@@ -192,6 +192,10 @@ public class GameView extends View {
 
     /** "Auto play" cheat: the optimizer picks the shot that pots the most balls and plays it for you. */
     private void startAuto() {
+        startAuto(false);
+    }
+
+    private void startAuto(final boolean oneShot) {
         phase = AI_THINK;
         final Game snapshot = game.copy();
         final long seed = rnd.nextLong();
@@ -205,7 +209,7 @@ public class GameView extends View {
             }
             post(() -> {
                 if (myGen != gen || phase != AI_THINK || game.current != 0) return;
-                if (!cheatAuto) { phase = IDLE; invalidate(); return; }
+                if (!oneShot && !cheatAuto) { phase = IDLE; invalidate(); return; }
                 aiShot = s;
                 if (s.cx >= 0 && game.validCuePlacement(s.cx, s.cy)) {
                     game.w.x[0] = s.cx;
@@ -1100,7 +1104,7 @@ public class GameView extends View {
         boolean myTurn = phase == IDLE && game.current == 0 && game.winner < 0;
         RectF ab = cheatRows[4];
         ab.set(left, y, left + pw, y + rh);
-        button(c, ab, autoAiming ? "计算中…" : "自动瞄准（最多进球，自己出杆）",
+        button(c, ab, "自动打这一杆（最多进球）",
                 myTurn ? 0xFF6A3A12 : 0xFF2A2F3A, myTurn ? 0xFFFFB74D : 0xFF3A3F4A);
         y += rh + gap;
         cheatClose.set(vw / 2f - vw * 0.08f, y, vw / 2f + vw * 0.08f, y + rh * 0.9f);
@@ -1127,38 +1131,11 @@ public class GameView extends View {
         return true;
     }
 
-    /** Lets the master-level AI pick the best shot for you and sets it up. */
+    /** One automatic shot: picks the shot that pots the most balls and plays it with exact power. */
     private void autoAim() {
-        if (autoAiming || phase != IDLE || game.current != 0 || game.winner >= 0) return;
-        autoAiming = true;
-        final Game snapshot = game.copy();
-        final long seed = rnd.nextLong();
-        final int myGen = gen;
-        new Thread(() -> {
-            AI.Shot s = new Optimizer(new Random(seed)).best(snapshot);
-            post(() -> {
-                autoAiming = false;
-                if (myGen != gen || phase != IDLE || game.current != 0) { invalidate(); return; }
-                if (s.cx >= 0 && game.ballInHand && game.validCuePlacement(s.cx, s.cy)) {
-                    game.w.x[0] = s.cx;
-                    game.w.y[0] = s.cy;
-                }
-                aim = s.angle;
-                suggestPower = s.power;
-                spinX = s.spinX;
-                spinY = s.spinY;
-                if (s.called >= 0) {
-                    calledPocket = s.called;
-                    calledManual = true;
-                }
-                cheatTraj = true;
-                prefs.edit().putBoolean("cheatTraj", true).apply();
-                cheatOpen = false;
-                game.message = "已自动瞄准：把力度拉到黄线 " + Math.round(s.power * 100) + "% 出杆";
-                invalidate();
-            });
-        }).start();
-        invalidate();
+        if (phase != IDLE || game.current != 0 || game.winner >= 0) return;
+        cheatOpen = false;
+        startAuto(true);
     }
 
     // ---------------------------------------------------------------- input
