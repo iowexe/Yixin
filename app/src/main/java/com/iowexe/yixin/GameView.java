@@ -852,6 +852,57 @@ public class GameView extends View {
         spinY = -ny;
     }
 
+    private void drawBanner(Canvas c) {
+        String msg = game.message;
+        if (!msg.equals(shownMessage)) {
+            shownMessage = msg;
+            messageAt = System.nanoTime();
+        }
+        String hint = null;
+        if (phase == IDLE && game.current == 0 && game.winner < 0) {
+            if (game.ballInHand) hint = game.kitchen ? "自由球：在开球线左侧拖动母球摆放" : "自由球：拖动母球摆放到任意位置";
+            else if (game.targetIsEight(0)) hint = "打 8 号球：点袋口可以指定袋口（黄圈）";
+        }
+        double age = (System.nanoTime() - messageAt) / 1e9;
+        String show = null;
+        int alpha = 0;
+        if (!msg.isEmpty() && age < 3.5 && phase != OVER) {
+            show = msg;
+            alpha = age > 3 ? (int) (255 * (3.5 - age) / 0.5) : 255;
+        } else if (hint != null) {
+            show = hint;
+            alpha = 220;
+        }
+        if (show == null) return;
+        text.setTextSize(vh * 0.042f);
+        float tw = text.measureText(show);
+        float cx = (sx(0) + sx(W)) / 2, cy = sy(0) + vh * 0.07f;
+        RectF r = new RectF(cx - tw / 2 - 16 * dp, cy - vh * 0.04f, cx + tw / 2 + 16 * dp, cy + vh * 0.035f);
+        fill.setColor(0xCC000000);
+        fill.setAlpha(alpha * 0xCC / 255);
+        c.drawRoundRect(r, r.height() / 2, r.height() / 2, fill);
+        text.setColor(Color.WHITE);
+        text.setAlpha(alpha);
+        c.drawText(show, cx, cy + text.getTextSize() * 0.3f, text);
+        text.setAlpha(255);
+    }
+
+    private void drawOver(Canvas c) {
+        fill.setColor(0xAA000000);
+        c.drawRect(0, 0, vw, vh, fill);
+        text.setColor(game.winner == 0 ? 0xFF6FE39B : 0xFFFF8A80);
+        text.setTextSize(vh * 0.12f);
+        c.drawText(game.winner == 0 ? "你赢了！" : "AI 获胜", vw / 2f, vh * 0.38f, text);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.045f);
+        c.drawText(game.message, vw / 2f, vh * 0.5f, text);
+        float bw = vw * 0.2f, bh = vh * 0.12f, gap = vw * 0.02f, y = vh * 0.62f;
+        againBtn.set(vw / 2f - bw - gap, y, vw / 2f - gap, y + bh);
+        overMenuBtn.set(vw / 2f + gap, y, vw / 2f + gap + bw, y + bh);
+        button(c, againBtn, "再来一局", 0xFF2E7D4F, 0xFF6FE39B);
+        button(c, overMenuBtn, "返回菜单", 0xFF2A2F3A, 0xFF444B5A);
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         float x = e.getX(), y = e.getY();
