@@ -25,12 +25,16 @@ jobs:
       - name: Build
         run: gradle assembleRelease
 
-      - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk Yixin-${{ github.run_number }}.apk
+      - name: Rename APKs
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk Yixin-${{ github.run_number }}.apk
+          cp fps/build/outputs/apk/release/fps-release.apk Strike-${{ github.run_number }}.apk
 
       - name: Publish APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: Yixin 撞球 build ${{ github.run_number }}
-          files: Yixin-${{ github.run_number }}.apk
+          name: build ${{ github.run_number }}（Yixin 撞球 + 突击行动）
+          files: |
+            Yixin-${{ github.run_number }}.apk
+            Strike-${{ github.run_number }}.apk
