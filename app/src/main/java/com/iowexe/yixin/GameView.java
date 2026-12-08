@@ -1,0 +1,819 @@
+package com.iowexe.yixin;
+
+import static com.iowexe.yixin.game.Table.H;
+import static com.iowexe.yixin.game.Table.HEAD_X;
+import static com.iowexe.yixin.game.Table.POCKETS;
+import static com.iowexe.yixin.game.Table.POCKET_R;
+import static com.iowexe.yixin.game.Table.R;
+import static com.iowexe.yixin.game.Table.W;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.DashPathEffect;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.view.MotionEvent;
+import android.view.View;
+
+import com.iowexe.yixin.game.AI;
+import com.iowexe.yixin.game.Game;
+import com.iowexe.yixin.game.Table;
+import com.iowexe.yixin.game.World;
+
+import java.util.Random;
+
+public class GameView extends View {
+    private static final int MENU = 0, PLAY = 1;
+    private static final int IDLE = 0, MOVING = 1, AI_THINK = 2, AI_ANIM = 3, OVER = 4;
+    private static final int T_NONE = 0, T_AIM = 1, T_POWER = 2, T_FINE = 3, T_PLACE = 4;
+    private static final double RAIL = 80;
+
+    private static final int[] BALL_COLORS = {
+            0xFFF4F1E6, 0xFFF2C200, 0xFF1E56C8, 0xFFD7261E, 0xFF5B2A86,
+            0xFFF07B12, 0xFF127A3C, 0xFF7A1F1F, 0xFF111111
+    };
+
+    private final SharedPreferences prefs;
+    private final Random rnd = new Random();
+    private final float dp;
+
+    private Game game;
+    private int screen = MENU;
+    private int phase = IDLE;
+    private int level;
+    private int breaker = 0;
+    private int gen = 0;
+
+    private double aim = 0;
+    private double power = 0;
+    private int touchMode = T_NONE;
+    private float downY, lastY;
+    private float fineOffset;
+    private double lastValidX, lastValidY;
+    private boolean placeValid = true;
+    private int calledPocket = 0;
+    private boolean calledManual;
+    private int shotCalled = -1;
+
+    private AI.Shot aiShot;
+    private double aiFrom;
+    private long aiStart;
+    private double acc;
+    private long lastNs;
+
+    private String shownMessage = "";
+    private long messageAt;
+
+    // Layout
+    private int vw, vh;
+    private float sc, ox, oy, hud;
+    private float tableLeft, tableRight, tableTop, tableBottom;
+    private final RectF powerBar = new RectF(), fineBar = new RectF(), menuBtn = new RectF();
+    private final RectF[] levelBtns = new RectF[5];
+    private final RectF startBtn = new RectF(), continueBtn = new RectF();
+    private final RectF againBtn = new RectF(), overMenuBtn = new RectF();
+
+    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dash = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path path = new Path();
+
+    public GameView(Context ctx) {
+        super(ctx);
+        dp = ctx.getResources().getDisplayMetrics().density;
+        prefs = ctx.getSharedPreferences("yixin", Context.MODE_PRIVATE);
+        level = prefs.getInt("level", 3);
+        stroke.setStyle(Paint.Style.STROKE);
+        dash.setStyle(Paint.Style.STROKE);
+        text.setTypeface(Typeface.DEFAULT_BOLD);
+        text.setTextAlign(Paint.Align.CENTER);
+        for (int i = 0; i < 5; i++) levelBtns[i] = new RectF();
+        setKeepScreenOn(true);
+    }
+
+    /** Back button: from a game go to the menu. Returns false when the app should close. */
+    public boolean onBack() {
+        if (screen == PLAY) {
+            screen = MENU;
+            invalidate();
+            return true;
+        }
+        return false;
+    }
+
+    // ---------------------------------------------------------------- game flow
+
+    private void newGame() {
+        gen++;
+        game = new Game();
+        game.newRack(breaker, rnd);
+        phase = IDLE;
+        aim = 0;
+        power = 0;
+        calledManual = false;
+        screen = PLAY;
+        lastValidX = game.w.x[0];
+        lastValidY = game.w.y[0];
+        if (game.current == 1) startAi();
+        invalidate();
+    }
+
+    private boolean gameInProgress() {
+        return game != null && phase != OVER;
+    }
+
+    private void shoot() {
+        shotCalled = game.targetIsEight(0) ? currentCall() : -1;
+        game.beginShot(aim, power);
+        power = 0;
+        acc = 0;
+        phase = MOVING;
+    }
+
+    private void afterShot() {
+        if (game.winner >= 0) {
+            phase = OVER;
+            return;
+        }
+        calledManual = false;
+        if (game.current == 1) {
+            startAi();
+        } else {
+            phase = IDLE;
+            lastValidX = game.w.x[0];
+            lastValidY = game.w.y[0];
+        }
+    }
+
+    private void startAi() {
+        phase = AI_THINK;
+        final Game snapshot = game.copy();
+        final int lv = level;
+        final long seed = rnd.nextLong();
+        final int myGen = gen;
+        new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            AI.Shot s = new AI(lv, new Random(seed)).think(snapshot);
+            long left = 700 - (System.currentTimeMillis() - t0);
+            if (left > 0) {
+                try { Thread.sleep(left); } catch (InterruptedException ignored) { }
+            }
+            post(() -> {
+                if (myGen != gen || phase != AI_THINK) return;
+                aiShot = s;
+                if (s.cx >= 0) {
+                    game.w.x[0] = s.cx;
+                    game.w.y[0] = s.cy;
+                }
+                aiFrom = aim;
+                aiStart = System.nanoTime();
+                phase = AI_ANIM;
+                invalidate();
+            });
+        }).start();
+    }
+
+    private int currentCall() {
+        if (calledManual) return calledPocket;
+        World.Aim a = game.w.predict(aim);
+        if (a.hit == 8) return Game.bestPocketFor(game.w.x[8], game.w.y[8], a.ox, a.oy);
+        // Default: pocket nearest to the 8-ball.
+        int best = 0;
+        double bd = Double.MAX_VALUE;
+        for (int p = 0; p < POCKETS.length; p++) {
+            double dx = POCKETS[p][0] - game.w.x[8], dy = POCKETS[p][1] - game.w.y[8];
+            double d = dx * dx + dy * dy;
+            if (d < bd) { bd = d; best = p; }
+        }
+        return best;
+    }
+
+    private void update() {
+        long now = System.nanoTime();
+        double dt = lastNs == 0 ? 0 : (now - lastNs) / 1e9;
+        lastNs = now;
+        if (dt > 0.1) dt = 0.1;
+        if (screen != PLAY || game == null) return;
+
+        if (phase == MOVING) {
+            acc += dt;
+            int guard = 0;
+            while (acc >= World.DT && guard < 30 && game.w.moving()) {
+                game.w.step();
+                acc -= World.DT;
+                guard++;
+            }
+            if (!game.w.moving()) {
+                game.endShot(shotCalled);
+                afterShot();
+            }
+        } else if (phase == AI_ANIM && aiShot != null) {
+            double t = (now - aiStart) / 1e9;
+            double diff = aiShot.angle - aiFrom;
+            while (diff > Math.PI) diff -= 2 * Math.PI;
+            while (diff < -Math.PI) diff += 2 * Math.PI;
+            if (t < 0.8) {
+                double e = t / 0.8;
+                e = e * e * (3 - 2 * e);
+                aim = aiFrom + diff * e;
+                power = 0;
+            } else if (t < 1.5) {
+                aim = aiShot.angle;
+                power = aiShot.power * (t - 0.8) / 0.7;
+            } else {
+                aim = aiShot.angle;
+                shotCalled = aiShot.called;
+                game.beginShot(aiShot.angle, aiShot.power);
+                power = 0;
+                acc = 0;
+                phase = MOVING;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- layout
+
+    @Override
+    protected void onSizeChanged(int w, int h, int ow, int oh) {
+        vw = w;
+        vh = h;
+        hud = h * 0.13f;
+        float side = w * 0.11f;
+        float tw = (float) (W + 2 * RAIL), th = (float) (H + 2 * RAIL);
+        sc = Math.min((w - 2 * side) / tw, (h - hud - h * 0.03f) / th);
+        float left = (w - tw * sc) / 2;
+        float top = hud + (h - hud - th * sc) / 2;
+        tableLeft = left;
+        tableRight = left + tw * sc;
+        tableTop = top;
+        tableBottom = top + th * sc;
+        ox = left + (float) (RAIL * sc);
+        oy = top + (float) (RAIL * sc);
+
+        float bw = Math.min(left * 0.42f, 46 * dp);
+        float bh = (tableBottom - tableTop) * 0.78f;
+        float by = (tableTop + tableBottom) / 2 - bh / 2;
+        powerBar.set(left / 2 - bw / 2, by, left / 2 + bw / 2, by + bh);
+        fineBar.set(w - left / 2 - bw / 2, by, w - left / 2 + bw / 2, by + bh);
+        menuBtn.set(10 * dp, hud * 0.18f, 10 * dp + Math.max(left - 20 * dp, 56 * dp), hud * 0.82f);
+    }
+
+    private float sx(double x) { return ox + (float) (x * sc); }
+    private float sy(double y) { return oy + (float) (y * sc); }
+    private double tx(float px) { return (px - ox) / sc; }
+    private double ty(float py) { return (py - oy) / sc; }
+
+    // ---------------------------------------------------------------- drawing
+
+    @Override
+    protected void onDraw(Canvas c) {
+        update();
+        c.drawColor(0xFF15171C);
+        if (screen == MENU) {
+            drawMenu(c);
+        } else {
+            drawTable(c);
+            drawBalls(c);
+            drawGuides(c);
+            drawCue(c);
+            drawHud(c);
+            drawControls(c);
+            drawBanner(c);
+            if (phase == OVER) drawOver(c);
+        }
+        postInvalidateOnAnimation();
+    }
+
+    private void drawMenu(Canvas c) {
+        float cx = vw / 2f;
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.11f);
+        c.drawText("Yixin 撞球", cx, vh * 0.22f, text);
+        text.setColor(0xFFA0A8B8);
+        text.setTextSize(vh * 0.045f);
+        c.drawText("8 球 · 人机对战", cx, vh * 0.31f, text);
+
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.05f);
+        c.drawText("AI 难度", cx, vh * 0.45f, text);
+        float bw = vw * 0.11f, gap = vw * 0.015f, bh = vh * 0.11f;
+        float total = 5 * bw + 4 * gap;
+        float x0 = cx - total / 2, y0 = vh * 0.5f;
+        for (int i = 0; i < 5; i++) {
+            RectF r = levelBtns[i];
+            r.set(x0 + i * (bw + gap), y0, x0 + i * (bw + gap) + bw, y0 + bh);
+            boolean sel = level == i + 1;
+            button(c, r, AI.LEVEL_NAMES[i], sel ? 0xFF2E7D4F : 0xFF2A2F3A, sel ? 0xFF6FE39B : 0xFF444B5A);
+        }
+
+        float sw = vw * 0.24f, sh = vh * 0.13f, sy = vh * 0.72f;
+        if (gameInProgress()) {
+            continueBtn.set(cx - sw - gap, sy, cx - gap, sy + sh);
+            startBtn.set(cx + gap, sy, cx + gap + sw, sy + sh);
+            button(c, continueBtn, "继续游戏", 0xFF2E7D4F, 0xFF6FE39B);
+            button(c, startBtn, "新游戏", 0xFF2A2F3A, 0xFF444B5A);
+        } else {
+            continueBtn.setEmpty();
+            startBtn.set(cx - sw / 2, sy, cx + sw / 2, sy + sh);
+            button(c, startBtn, "开始游戏", 0xFF2E7D4F, 0xFF6FE39B);
+        }
+    }
+
+    private void button(Canvas c, RectF r, String label, int bg, int border) {
+        fill.setShader(null);
+        fill.setColor(bg);
+        float rad = r.height() * 0.25f;
+        c.drawRoundRect(r, rad, rad, fill);
+        stroke.setColor(border);
+        stroke.setStrokeWidth(2 * dp);
+        c.drawRoundRect(r, rad, rad, stroke);
+        text.setColor(Color.WHITE);
+        text.setTextSize(r.height() * 0.38f);
+        c.drawText(label, r.centerX(), r.centerY() + text.getTextSize() * 0.35f, text);
+    }
+
+    private void drawTable(Canvas c) {
+        float railR = (float) (RAIL * sc * 0.6);
+        fill.setShader(new LinearGradient(0, tableTop, 0, tableBottom, 0xFF7A4724, 0xFF4E2B13, Shader.TileMode.CLAMP));
+        c.drawRoundRect(tableLeft, tableTop, tableRight, tableBottom, railR, railR, fill);
+        fill.setShader(null);
+
+        // Cushions and felt
+        float cush = (float) (RAIL * 0.28 * sc);
+        fill.setColor(0xFF15623A);
+        c.drawRect(sx(0) - cush, sy(0) - cush, sx(W) + cush, sy(H) + cush, fill);
+        fill.setShader(new RadialGradient(sx(W / 2), sy(H / 2), (float) (W * sc * 0.6),
+                0xFF23874F, 0xFF186A3C, Shader.TileMode.CLAMP));
+        c.drawRect(sx(0), sy(0), sx(W), sy(H), fill);
+        fill.setShader(null);
+
+        // Diamonds
+        fill.setColor(0xFFE8DCC0);
+        float dr = 2.2f * dp;
+        for (int i = 1; i < 8; i++) {
+            if (i == 4) continue;
+            c.drawCircle(sx(W * i / 8), sy(-RAIL * 0.6), dr, fill);
+            c.drawCircle(sx(W * i / 8), sy(H + RAIL * 0.6), dr, fill);
+        }
+        for (int i = 1; i < 4; i++) {
+            c.drawCircle(sx(-RAIL * 0.6), sy(H * i / 4), dr, fill);
+            c.drawCircle(sx(W + RAIL * 0.6), sy(H * i / 4), dr, fill);
+        }
+
+        // Head string and foot spot
+        stroke.setColor(0x33FFFFFF);
+        stroke.setStrokeWidth(1 * dp);
+        c.drawLine(sx(HEAD_X), sy(0), sx(HEAD_X), sy(H), stroke);
+        fill.setColor(0x55FFFFFF);
+        c.drawCircle(sx(Table.FOOT_X), sy(H / 2), 2 * dp, fill);
+
+        // Pockets
+        for (int p = 0; p < POCKETS.length; p++) {
+            fill.setColor(0xFF0A0A0A);
+            c.drawCircle(sx(POCKETS[p][0]), sy(POCKETS[p][1]), (float) (POCKET_R[p] * sc * 1.05), fill);
+        }
+
+        boolean showCall = game.winner < 0 && phase != MOVING && game.targetIsEight(game.current)
+                && (phase == IDLE || phase == AI_ANIM) && !game.breakShot;
+        if (showCall) {
+            int p = game.current == 0 ? currentCall() : (aiShot != null ? aiShot.called : -1);
+            if (p >= 0) {
+                stroke.setColor(0xFFFFD54F);
+                stroke.setStrokeWidth(3 * dp);
+                c.drawCircle(sx(POCKETS[p][0]), sy(POCKETS[p][1]), (float) (POCKET_R[p] * sc * 1.25), stroke);
+            }
+        }
+    }
+
+    private void drawBalls(Canvas c) {
+        float r = (float) (R * sc);
+        for (int i = World.N - 1; i >= 0; i--) {
+            if (!game.w.on[i]) continue;
+            drawBall(c, i, sx(game.w.x[i]), sy(game.w.y[i]), r, true);
+        }
+        if (game.ballInHand && game.current == 0 && phase == IDLE) {
+            float pulse = (float) (0.5 + 0.5 * Math.sin(System.nanoTime() / 2.5e8));
+            dash.setColor(placeValid ? 0xFFFFFFFF : 0xFFFF5252);
+            dash.setAlpha((int) (120 + 120 * pulse));
+            dash.setStrokeWidth(2 * dp);
+            dash.setPathEffect(new DashPathEffect(new float[]{6 * dp, 4 * dp}, 0));
+            c.drawCircle(sx(game.w.x[0]), sy(game.w.y[0]), r * 2.2f, dash);
+            dash.setPathEffect(null);
+        }
+    }
+
+    private void drawBall(Canvas c, int id, float cx, float cy, float r, boolean shadow) {
+        fill.setShader(null);
+        if (shadow) {
+            fill.setColor(0x55000000);
+            c.drawCircle(cx + r * 0.15f, cy + r * 0.22f, r, fill);
+        }
+        int col = BALL_COLORS[id <= 8 ? id : id - 8];
+        if (id >= 9) {
+            fill.setColor(BALL_COLORS[0]);
+            c.drawCircle(cx, cy, r, fill);
+            c.save();
+            path.reset();
+            path.addCircle(cx, cy, r, Path.Direction.CW);
+            c.clipPath(path);
+            fill.setColor(col);
+            c.drawRect(cx - r, cy - r * 0.55f, cx + r, cy + r * 0.55f, fill);
+            c.restore();
+        } else {
+            fill.setColor(col);
+            c.drawCircle(cx, cy, r, fill);
+        }
+        if (id > 0 && r >= 5 * dp) {
+            fill.setColor(0xFFF8F6EE);
+            c.drawCircle(cx, cy, r * 0.5f, fill);
+            text.setColor(0xFF111111);
+            text.setTextSize(r * 0.62f);
+            c.drawText(String.valueOf(id), cx, cy + r * 0.22f, text);
+        }
+        fill.setShader(new RadialGradient(cx - r * 0.35f, cy - r * 0.4f, r * 1.3f,
+                0x66FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, r, fill);
+        fill.setShader(new RadialGradient(cx, cy, r, 0x00000000, 0x44000000, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, r, fill);
+        fill.setShader(null);
+    }
+
+    private boolean guidesVisible() {
+        if (game.winner >= 0 || !game.w.on[0]) return false;
+        if (phase == IDLE && game.current == 0 && touchMode != T_PLACE) return true;
+        return phase == AI_ANIM;
+    }
+
+    private void drawGuides(Canvas c) {
+        if (!guidesVisible()) return;
+        World.Aim a = game.w.predict(aim);
+        float r = (float) (R * sc);
+        float x0 = sx(game.w.x[0]), y0 = sy(game.w.y[0]);
+        float gx = sx(a.gx), gy = sy(a.gy);
+        stroke.setColor(0xDDFFFFFF);
+        stroke.setStrokeWidth(1.6f * dp);
+        c.drawLine(x0, y0, gx, gy, stroke);
+        c.drawCircle(gx, gy, r, stroke);
+        if (a.hit < 0) return;
+        boolean legal = game.isLegalTarget(game.current, a.hit);
+        if (!legal) {
+            stroke.setColor(0xFFFF5252);
+            stroke.setStrokeWidth(2.5f * dp);
+            float k = r * 0.6f;
+            c.drawLine(gx - k, gy - k, gx + k, gy + k, stroke);
+            c.drawLine(gx - k, gy + k, gx + k, gy - k, stroke);
+            c.drawCircle(gx, gy, r, stroke);
+            return;
+        }
+        float bx = sx(game.w.x[a.hit]), by = sy(game.w.y[a.hit]);
+        double objLen = (120 + 380 * a.cut) * sc;
+        stroke.setColor(0xFFFFFFFF);
+        stroke.setStrokeWidth(2 * dp);
+        c.drawLine(bx, by, bx + (float) (a.ox * objLen), by + (float) (a.oy * objLen), stroke);
+        double cueLen = (60 + 220 * (1 - a.cut)) * sc;
+        stroke.setColor(0x99FFFFFF);
+        stroke.setStrokeWidth(1.4f * dp);
+        c.drawLine(gx, gy, gx + (float) (a.cx * cueLen), gy + (float) (a.cy * cueLen), stroke);
+    }
+
+    private void drawCue(Canvas c) {
+        boolean show = game.winner < 0 && game.w.on[0]
+                && ((phase == IDLE && game.current == 0 && touchMode != T_PLACE) || phase == AI_ANIM);
+        if (!show) return;
+        double dx = Math.cos(aim), dy = Math.sin(aim);
+        double start = R + 10 + power * 260;
+        double len = 1450;
+        double bx = game.w.x[0], by = game.w.y[0];
+        double tipX = bx - dx * start, tipY = by - dy * start;
+        double endX = bx - dx * (start + len), endY = by - dy * (start + len);
+        double nx = -dy, ny = dx;
+        double wTip = 6.5, wEnd = 15;
+
+        path.reset();
+        path.moveTo(sx(tipX + nx * wTip), sy(tipY + ny * wTip));
+        path.lineTo(sx(endX + nx * wEnd), sy(endY + ny * wEnd));
+        path.lineTo(sx(endX - nx * wEnd), sy(endY - ny * wEnd));
+        path.lineTo(sx(tipX - nx * wTip), sy(tipY - ny * wTip));
+        path.close();
+        fill.setShader(new LinearGradient(sx(tipX), sy(tipY), sx(endX), sy(endY),
+                new int[]{0xFFF3E2C0, 0xFFE0B97A, 0xFF8A4F22, 0xFF2B1A10},
+                new float[]{0f, 0.55f, 0.72f, 1f}, Shader.TileMode.CLAMP));
+        c.drawPath(path, fill);
+        fill.setShader(null);
+        // Ferrule and tip
+        fill.setColor(0xFFF8F8F8);
+        double fx = bx - dx * (start + 22), fy = by - dy * (start + 22);
+        stroke.setColor(0xFFF8F8F8);
+        stroke.setStrokeWidth((float) (2 * wTip * sc));
+        c.drawLine(sx(tipX), sy(tipY), sx(fx), sy(fy), stroke);
+        stroke.setColor(0xFF3A6FB0);
+        double t2x = bx - dx * (start + 7), t2y = by - dy * (start + 7);
+        c.drawLine(sx(tipX), sy(tipY), sx(t2x), sy(t2y), stroke);
+    }
+
+    private void drawHud(Canvas c) {
+        button(c, menuBtn, "菜单", 0xFF2A2F3A, 0xFF444B5A);
+        float pw = vw * 0.36f;
+        float lx = vw * 0.5f - pw - vw * 0.02f, rx = vw * 0.5f + vw * 0.02f;
+        playerPanel(c, 0, lx, pw, "你");
+        playerPanel(c, 1, rx, pw, "AI · " + AI.LEVEL_NAMES[level - 1]);
+    }
+
+    private void playerPanel(Canvas c, int p, float x, float w, String name) {
+        RectF r = new RectF(x, hud * 0.12f, x + w, hud * 0.88f);
+        boolean active = game.current == p && game.winner < 0;
+        fill.setColor(active ? 0xFF243A2E : 0xFF20242C);
+        float rad = r.height() * 0.3f;
+        c.drawRoundRect(r, rad, rad, fill);
+        if (active) {
+            stroke.setColor(0xFF6FE39B);
+            stroke.setStrokeWidth(2 * dp);
+            c.drawRoundRect(r, rad, rad, stroke);
+        }
+        text.setTextAlign(Paint.Align.LEFT);
+        text.setColor(Color.WHITE);
+        text.setTextSize(r.height() * 0.38f);
+        float tx = r.left + r.height() * 0.4f;
+        c.drawText(name, tx, r.centerY() + text.getTextSize() * 0.35f, text);
+        float nameW = text.measureText(name);
+        text.setTextAlign(Paint.Align.CENTER);
+
+        float mr = r.height() * 0.22f;
+        float bx = tx + nameW + mr * 2.2f;
+        float by = r.centerY();
+        int g = game.group[p];
+        if (game.targetIsEight(p) && g != 0) {
+            drawBall(c, 8, bx, by, mr, false);
+        } else if (g == 0) {
+            text.setColor(0xFF8A93A6);
+            text.setTextSize(r.height() * 0.3f);
+            text.setTextAlign(Paint.Align.LEFT);
+            c.drawText(game.breakShot ? "等待开球" : "未分组", bx - mr, by + text.getTextSize() * 0.35f, text);
+            text.setTextAlign(Paint.Align.CENTER);
+        } else {
+            for (int id = 1; id < World.N; id++) {
+                if (id == 8 || Table.groupOf(id) != g || !game.w.on[id]) continue;
+                if (bx + mr > r.right - mr * 0.5f) break;
+                drawBall(c, id, bx, by, mr, false);
+                bx += mr * 2.3f;
+            }
+        }
+        if (game.current == p && phase == AI_THINK) {
+            text.setColor(0xFFFFD54F);
+            text.setTextSize(r.height() * 0.3f);
+            text.setTextAlign(Paint.Align.RIGHT);
+            c.drawText("思考中…", r.right - r.height() * 0.3f, r.centerY() + text.getTextSize() * 0.35f, text);
+            text.setTextAlign(Paint.Align.CENTER);
+        }
+    }
+
+    private void drawControls(Canvas c) {
+        boolean myTurn = phase == IDLE && game.current == 0;
+        int alpha = myTurn ? 255 : 90;
+
+        // Power bar
+        fill.setColor(0xFF20242C);
+        float rad = powerBar.width() * 0.3f;
+        c.drawRoundRect(powerBar, rad, rad, fill);
+        float shown = (float) power;
+        if (shown > 0) {
+            RectF f = new RectF(powerBar.left, powerBar.top, powerBar.right,
+                    powerBar.top + powerBar.height() * shown);
+            fill.setShader(new LinearGradient(0, powerBar.top, 0, powerBar.bottom,
+                    new int[]{0xFF4CD07D, 0xFFF2C200, 0xFFE53935}, null, Shader.TileMode.CLAMP));
+            c.drawRoundRect(f, rad, rad, fill);
+            fill.setShader(null);
+        }
+        stroke.setColor(0xFF444B5A);
+        stroke.setAlpha(alpha);
+        stroke.setStrokeWidth(2 * dp);
+        c.drawRoundRect(powerBar, rad, rad, stroke);
+        stroke.setAlpha(255);
+        text.setColor(Color.WHITE);
+        text.setAlpha(alpha);
+        text.setTextSize(Math.min(powerBar.width() * 0.42f, 15 * dp));
+        c.drawText("力度", powerBar.centerX(), powerBar.top - 8 * dp, text);
+        c.drawText("↓", powerBar.centerX(), powerBar.bottom + text.getTextSize() + 6 * dp, text);
+
+        // Fine aim wheel
+        fill.setColor(0xFF20242C);
+        c.drawRoundRect(fineBar, rad, rad, fill);
+        c.save();
+        c.clipRect(fineBar);
+        stroke.setColor(0xFF5A6273);
+        stroke.setAlpha(alpha);
+        stroke.setStrokeWidth(1.5f * dp);
+        float spacing = 9 * dp;
+        float off = ((fineOffset % spacing) + spacing) % spacing;
+        for (float y = fineBar.top - spacing + off; y < fineBar.bottom + spacing; y += spacing) {
+            c.drawLine(fineBar.left + fineBar.width() * 0.2f, y, fineBar.right - fineBar.width() * 0.2f, y, stroke);
+        }
+        c.restore();
+        stroke.setColor(0xFF444B5A);
+        stroke.setStrokeWidth(2 * dp);
+        c.drawRoundRect(fineBar, rad, rad, stroke);
+        stroke.setAlpha(255);
+        c.drawText("微调", fineBar.centerX(), fineBar.top - 8 * dp, text);
+        text.setAlpha(255);
+    }
+
+    private void drawBanner(Canvas c) {
+        String msg = game.message;
+        if (!msg.equals(shownMessage)) {
+            shownMessage = msg;
+            messageAt = System.nanoTime();
+        }
+        String hint = null;
+        if (phase == IDLE && game.current == 0 && game.winner < 0) {
+            if (game.ballInHand) hint = game.kitchen ? "自由球：在开球线左侧拖动母球摆放" : "自由球：拖动母球摆放到任意位置";
+            else if (game.targetIsEight(0)) hint = "打 8 号球：点袋口可以指定袋口（黄圈）";
+        }
+        double age = (System.nanoTime() - messageAt) / 1e9;
+        String show = null;
+        int alpha = 0;
+        if (!msg.isEmpty() && age < 3.5 && phase != OVER) {
+            show = msg;
+            alpha = age > 3 ? (int) (255 * (3.5 - age) / 0.5) : 255;
+        } else if (hint != null) {
+            show = hint;
+            alpha = 220;
+        }
+        if (show == null) return;
+        text.setTextSize(vh * 0.042f);
+        float tw = text.measureText(show);
+        float cx = (sx(0) + sx(W)) / 2, cy = sy(0) + vh * 0.07f;
+        RectF r = new RectF(cx - tw / 2 - 16 * dp, cy - vh * 0.04f, cx + tw / 2 + 16 * dp, cy + vh * 0.035f);
+        fill.setColor(0xCC000000);
+        fill.setAlpha(alpha * 0xCC / 255);
+        c.drawRoundRect(r, r.height() / 2, r.height() / 2, fill);
+        text.setColor(Color.WHITE);
+        text.setAlpha(alpha);
+        c.drawText(show, cx, cy + text.getTextSize() * 0.3f, text);
+        text.setAlpha(255);
+    }
+
+    private void drawOver(Canvas c) {
+        fill.setColor(0xAA000000);
+        c.drawRect(0, 0, vw, vh, fill);
+        text.setColor(game.winner == 0 ? 0xFF6FE39B : 0xFFFF8A80);
+        text.setTextSize(vh * 0.12f);
+        c.drawText(game.winner == 0 ? "你赢了！" : "AI 获胜", vw / 2f, vh * 0.38f, text);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.045f);
+        c.drawText(game.message, vw / 2f, vh * 0.5f, text);
+        float bw = vw * 0.2f, bh = vh * 0.12f, gap = vw * 0.02f, y = vh * 0.62f;
+        againBtn.set(vw / 2f - bw - gap, y, vw / 2f - gap, y + bh);
+        overMenuBtn.set(vw / 2f + gap, y, vw / 2f + gap + bw, y + bh);
+        button(c, againBtn, "再来一局", 0xFF2E7D4F, 0xFF6FE39B);
+        button(c, overMenuBtn, "返回菜单", 0xFF2A2F3A, 0xFF444B5A);
+    }
+
+    // ---------------------------------------------------------------- input
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        float x = e.getX(), y = e.getY();
+        int act = e.getActionMasked();
+
+        if (screen == MENU) {
+            if (act == MotionEvent.ACTION_UP) {
+                for (int i = 0; i < 5; i++) {
+                    if (levelBtns[i].contains(x, y)) {
+                        level = i + 1;
+                        prefs.edit().putInt("level", level).apply();
+                    }
+                }
+                if (continueBtn.contains(x, y) && gameInProgress()) {
+                    screen = PLAY;
+                    lastNs = 0;
+                } else if (startBtn.contains(x, y)) {
+                    breaker = 0;
+                    newGame();
+                }
+                invalidate();
+            }
+            return true;
+        }
+
+        if (phase == OVER) {
+            if (act == MotionEvent.ACTION_UP) {
+                if (againBtn.contains(x, y)) {
+                    breaker = 1 - breaker;
+                    newGame();
+                } else if (overMenuBtn.contains(x, y)) {
+                    screen = MENU;
+                }
+            }
+            return true;
+        }
+
+        if (act == MotionEvent.ACTION_DOWN && menuBtn.contains(x, y)) {
+            touchMode = T_NONE;
+            screen = MENU;
+            return true;
+        }
+
+        boolean myTurn = phase == IDLE && game.current == 0 && game.winner < 0;
+        if (!myTurn) {
+            touchMode = T_NONE;
+            return true;
+        }
+
+        switch (act) {
+            case MotionEvent.ACTION_DOWN: {
+                if (x < tableLeft) {
+                    touchMode = T_POWER;
+                    downY = y;
+                    power = 0;
+                } else if (x > tableRight) {
+                    touchMode = T_FINE;
+                    lastY = y;
+                } else {
+                    double mx = tx(x), my = ty(y);
+                    double dx = mx - game.w.x[0], dy = my - game.w.y[0];
+                    double grab = Math.max(R * 3, 36 * dp / sc);
+                    if (game.ballInHand && dx * dx + dy * dy < grab * grab) {
+                        touchMode = T_PLACE;
+                        lastValidX = game.w.x[0];
+                        lastValidY = game.w.y[0];
+                    } else if (game.targetIsEight(0) && !game.breakShot && pocketAt(mx, my) >= 0) {
+                        calledPocket = pocketAt(mx, my);
+                        calledManual = true;
+                        touchMode = T_NONE;
+                    } else {
+                        touchMode = T_AIM;
+                        aimAt(mx, my);
+                    }
+                }
+                break;
+            }
+            case MotionEvent.ACTION_MOVE:
+                if (touchMode == T_POWER) {
+                    power = Math.max(0, Math.min(1, (y - downY) / powerBar.height()));
+                } else if (touchMode == T_FINE) {
+                    float d = y - lastY;
+                    aim += d * 0.0006 / dp;
+                    fineOffset += d;
+                    lastY = y;
+                } else if (touchMode == T_AIM) {
+                    aimAt(tx(x), ty(y));
+                } else if (touchMode == T_PLACE) {
+                    double mx = Math.max(R, Math.min(W - R, tx(x)));
+                    double my = Math.max(R, Math.min(H - R, ty(y)));
+                    if (game.kitchen) mx = Math.min(mx, HEAD_X);
+                    game.w.x[0] = mx;
+                    game.w.y[0] = my;
+                    placeValid = game.validCuePlacement(mx, my);
+                    if (placeValid) {
+                        lastValidX = mx;
+                        lastValidY = my;
+                    }
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+                if (touchMode == T_POWER) {
+                    if (power > 0.03) shoot();
+                    else power = 0;
+                } else if (touchMode == T_PLACE) {
+                    if (!placeValid) {
+                        game.w.x[0] = lastValidX;
+                        game.w.y[0] = lastValidY;
+                        placeValid = true;
+                    }
+                }
+                touchMode = T_NONE;
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                if (touchMode == T_PLACE && !placeValid) {
+                    game.w.x[0] = lastValidX;
+                    game.w.y[0] = lastValidY;
+                    placeValid = true;
+                }
+                if (touchMode == T_POWER) power = 0;
+                touchMode = T_NONE;
+                break;
+        }
+        return true;
+    }
+
+    private void aimAt(double mx, double my) {
+        double dx = mx - game.w.x[0], dy = my - game.w.y[0];
+        if (dx * dx + dy * dy > 1) aim = Math.atan2(dy, dx);
+    }
+
+    private int pocketAt(double mx, double my) {
+        for (int p = 0; p < POCKETS.length; p++) {
+            double dx = mx - POCKETS[p][0], dy = my - POCKETS[p][1];
+            if (dx * dx + dy * dy < 130 * 130) return p;
+        }
+        return -1;
+    }
+}
