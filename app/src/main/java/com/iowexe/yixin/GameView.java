@@ -32,7 +32,7 @@ import java.util.Random;
 public class GameView extends View {
     private static final int MENU = 0, PLAY = 1;
     private static final int IDLE = 0, MOVING = 1, AI_THINK = 2, AI_ANIM = 3, OVER = 4;
-    private static final int T_NONE = 0, T_AIM = 1, T_POWER = 2, T_FINE = 3, T_PLACE = 4;
+    private static final int T_NONE = 0, T_AIM = 1, T_POWER = 2, T_FINE = 3, T_PLACE = 4, T_SPIN = 5;
     private static final double RAIL = 80;
 
     private static final int[] BALL_COLORS = {
@@ -67,6 +67,12 @@ public class GameView extends View {
     private long aiStart;
     private double acc;
     private long lastNs;
+
+    private final BallRenderer balls = new BallRenderer();
+    private double spinX, spinY;
+    private boolean spinOpen;
+    private float spinCx, spinCy, spinR;
+    private final RectF spinResetBtn = new RectF(), spinOkBtn = new RectF();
 
     private String shownMessage = "";
     private long messageAt;
@@ -115,6 +121,9 @@ public class GameView extends View {
         gen++;
         game = new Game();
         game.newRack(breaker, rnd);
+        balls.reset(game.w, rnd);
+        spinX = spinY = 0;
+        spinOpen = false;
         phase = IDLE;
         aim = 0;
         power = 0;
@@ -132,7 +141,8 @@ public class GameView extends View {
 
     private void shoot() {
         shotCalled = game.targetIsEight(0) ? currentCall() : -1;
-        game.beginShot(aim, power);
+        game.beginShot(aim, power, spinX, spinY);
+        spinX = spinY = 0;
         power = 0;
         acc = 0;
         phase = MOVING;
@@ -211,6 +221,7 @@ public class GameView extends View {
                 acc -= World.DT;
                 guard++;
             }
+            balls.update(game.w);
             if (!game.w.moving()) {
                 game.endShot(shotCalled);
                 afterShot();
@@ -231,7 +242,7 @@ public class GameView extends View {
             } else {
                 aim = aiShot.angle;
                 shotCalled = aiShot.called;
-                game.beginShot(aiShot.angle, aiShot.power);
+                game.beginShot(aiShot.angle, aiShot.power, aiShot.spinX, aiShot.spinY);
                 power = 0;
                 acc = 0;
                 phase = MOVING;
@@ -264,6 +275,10 @@ public class GameView extends View {
         powerBar.set(left / 2 - bw / 2, by, left / 2 + bw / 2, by + bh);
         fineBar.set(w - left / 2 - bw / 2, by, w - left / 2 + bw / 2, by + bh);
         menuBtn.set(10 * dp, hud * 0.18f, 10 * dp + Math.max(left - 20 * dp, 56 * dp), hud * 0.82f);
+        spinCx = fineBar.centerX();
+        spinCy = hud * 0.5f;
+        spinR = Math.min(hud * 0.4f, left * 0.32f);
+        balls.setRadius((float) (R * sc));
     }
 
     private float sx(double x) { return ox + (float) (x * sc); }
@@ -287,6 +302,7 @@ public class GameView extends View {
             drawHud(c);
             drawControls(c);
             drawBanner(c);
+            if (spinOpen) drawSpinPicker(c);
             if (phase == OVER) drawOver(c);
         }
         postInvalidateOnAnimation();
@@ -395,9 +411,15 @@ public class GameView extends View {
 
     private void drawBalls(Canvas c) {
         float r = (float) (R * sc);
+        fill.setShader(null);
+        fill.setColor(0x55000000);
+        for (int i = 0; i < World.N; i++) {
+            if (!game.w.on[i]) continue;
+            c.drawCircle(sx(game.w.x[i]) + r * 0.15f, sy(game.w.y[i]) + r * 0.22f, r, fill);
+        }
         for (int i = World.N - 1; i >= 0; i--) {
             if (!game.w.on[i]) continue;
-            drawBall(c, i, sx(game.w.x[i]), sy(game.w.y[i]), r, true);
+            balls.draw(c, i, sx(game.w.x[i]), sy(game.w.y[i]), text);
         }
         if (game.ballInHand && game.current == 0 && phase == IDLE) {
             float pulse = (float) (0.5 + 0.5 * Math.sin(System.nanoTime() / 2.5e8));
@@ -623,6 +645,77 @@ public class GameView extends View {
         stroke.setAlpha(255);
         c.drawText("微调", fineBar.centerX(), fineBar.top - 8 * dp, text);
         text.setAlpha(255);
+
+        // Cue-ball hit point
+        double sxv = spinX, syv = spinY;
+        if (phase == AI_ANIM && aiShot != null) { sxv = aiShot.spinX; syv = aiShot.spinY; }
+        drawSpinBall(c, spinCx, spinCy, spinR, sxv, syv);
+        if (myTurn && (spinX != 0 || spinY != 0)) {
+            stroke.setColor(0xFFFFD54F);
+            stroke.setStrokeWidth(2 * dp);
+            c.drawCircle(spinCx, spinCy, spinR + 3 * dp, stroke);
+        }
+    }
+
+    private void drawSpinBall(Canvas c, float cx, float cy, float r, double sxv, double syv) {
+        fill.setShader(new RadialGradient(cx - r * 0.3f, cy - r * 0.35f, r * 1.4f,
+                0xFFFFFFFF, 0xFFB8B4AA, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, r, fill);
+        fill.setShader(null);
+        stroke.setColor(0x33000000);
+        stroke.setStrokeWidth(Math.max(1, r * 0.02f));
+        c.drawLine(cx - r, cy, cx + r, cy, stroke);
+        c.drawLine(cx, cy - r, cx, cy + r, stroke);
+        fill.setColor(0xFFD32020);
+        c.drawCircle(cx + (float) (sxv * r * 0.8), cy - (float) (syv * r * 0.8), r * 0.16f, fill);
+    }
+
+    private void drawSpinPicker(Canvas c) {
+        fill.setColor(0xB0000000);
+        c.drawRect(0, 0, vw, vh, fill);
+        float r = vh * 0.27f, cx = vw / 2f, cy = vh * 0.46f;
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.045f);
+        c.drawText("拖动红点选择击球点", cx, cy - r - vh * 0.05f, text);
+        drawSpinBall(c, cx, cy, r, spinX, spinY);
+        text.setTextSize(vh * 0.032f);
+        text.setColor(0xFFCCCCCC);
+        c.drawText("高杆（跟进）", cx, cy - r * 0.55f, text);
+        c.drawText("低杆（拉回）", cx, cy + r * 0.62f, text);
+        c.drawText("左塞", cx - r * 0.62f, cy - r * 0.08f, text);
+        c.drawText("右塞", cx + r * 0.62f, cy - r * 0.08f, text);
+        float bw = vw * 0.13f, bh = vh * 0.1f, gap = vw * 0.015f, by = cy + r + vh * 0.04f;
+        spinResetBtn.set(cx - bw - gap, by, cx - gap, by + bh);
+        spinOkBtn.set(cx + gap, by, cx + gap + bw, by + bh);
+        button(c, spinResetBtn, "复位", 0xFF2A2F3A, 0xFF444B5A);
+        button(c, spinOkBtn, "确定", 0xFF2E7D4F, 0xFF6FE39B);
+    }
+
+    private boolean spinTouch(MotionEvent e) {
+        float x = e.getX(), y = e.getY();
+        int act = e.getActionMasked();
+        float r = vh * 0.27f, cx = vw / 2f, cy = vh * 0.46f;
+        float dx = x - cx, dy = y - cy;
+        boolean inBall = dx * dx + dy * dy < (r * 1.15f) * (r * 1.15f);
+        if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE) {
+            if (inBall || touchMode == T_SPIN) {
+                touchMode = T_SPIN;
+                double nx = dx / (r * 0.8), ny = dy / (r * 0.8);
+                double d = Math.sqrt(nx * nx + ny * ny);
+                if (d > 1) { nx /= d; ny /= d; }
+                spinX = nx;
+                spinY = -ny;
+            }
+        } else if (act == MotionEvent.ACTION_UP) {
+            if (touchMode != T_SPIN) {
+                if (spinResetBtn.contains(x, y)) { spinX = spinY = 0; }
+                else if (spinOkBtn.contains(x, y) || !inBall) spinOpen = false;
+            }
+            touchMode = T_NONE;
+        } else if (act == MotionEvent.ACTION_CANCEL) {
+            touchMode = T_NONE;
+        }
+        return true;
     }
 
     private void drawBanner(Canvas c) {
@@ -724,7 +817,17 @@ public class GameView extends View {
         boolean myTurn = phase == IDLE && game.current == 0 && game.winner < 0;
         if (!myTurn) {
             touchMode = T_NONE;
+            spinOpen = false;
             return true;
+        }
+        if (spinOpen) return spinTouch(e);
+        if (act == MotionEvent.ACTION_DOWN) {
+            float ddx = x - spinCx, ddy = y - spinCy;
+            if (ddx * ddx + ddy * ddy < (spinR * 1.3f) * (spinR * 1.3f)) {
+                spinOpen = true;
+                touchMode = T_NONE;
+                return true;
+            }
         }
 
         switch (act) {

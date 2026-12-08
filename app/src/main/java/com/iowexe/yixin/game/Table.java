@@ -6,15 +6,16 @@ public final class Table {
 
     public static final double W = 2540;
     public static final double H = 1270;
-    public static final double R = 28.575;
+    /** Ball radius: ~3% of the table width in diameter, like 8 Ball Pool. */
+    public static final double R = 38;
 
     /** Pocket centres: top-left, top-middle, top-right, bottom-left, bottom-middle, bottom-right. */
     public static final double[][] POCKETS = {
-            {0, 0}, {W / 2, -12}, {W, 0},
-            {0, H}, {W / 2, H + 12}, {W, H}
+            {0, 0}, {W / 2, -16}, {W, 0},
+            {0, H}, {W / 2, H + 16}, {W, H}
     };
     /** Capture radius of each pocket: a ball whose centre comes this close drops. */
-    public static final double[] POCKET_R = {68, 58, 68, 68, 58, 68};
+    public static final double[] POCKET_R = {90, 77, 90, 90, 77, 90};
 
     /** Head string (break area is left of this line) and spots. */
     public static final double HEAD_X = W / 4;

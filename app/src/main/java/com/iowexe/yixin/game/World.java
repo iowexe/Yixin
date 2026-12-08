@@ -6,21 +6,32 @@ import static com.iowexe.yixin.game.Table.POCKET_R;
 import static com.iowexe.yixin.game.Table.R;
 import static com.iowexe.yixin.game.Table.W;
 
-/** Ball positions and the physics simulation. Ball 0 is the cue ball, 1-15 the object balls. */
+/**
+ * Ball positions and the physics simulation. Ball 0 is the cue ball, 1-15 the object balls.
+ * Object balls always roll. The cue ball also has a spin velocity (wx, wy): the surface speed
+ * its spin wants it to roll at. When that differs from its real velocity it slides, and cloth
+ * friction pulls the two together. That is what makes follow and draw work.
+ */
 public final class World {
     public static final int N = 16;
     public static final double DT = 1.0 / 120;
     public static final double MAX_SPEED = 5200;
 
-    private static final double FRICTION_A = 180;   // constant rolling deceleration, mm/s^2
+    private static final double FRICTION_A = 180;   // rolling deceleration, mm/s^2
     private static final double FRICTION_K = 0.45;  // speed-proportional drag, 1/s
+    private static final double SLIDE_A = 2000;     // sliding friction, mm/s^2
     private static final double STOP_SPEED = 6;
     private static final double BALL_E = 0.95;
     private static final double RAIL_E = 0.78;
     private static final double RAIL_TANGENT = 0.96;
+    private static final double ENGLISH = 0.4;
 
     public final double[] x = new double[N], y = new double[N], vx = new double[N], vy = new double[N];
     public final boolean[] on = new boolean[N];
+    /** Total distance each ball's surface has rolled, for the rolling animation. */
+    public final double[] rollX = new double[N], rollY = new double[N];
+    public double wx, wy;   // cue-ball spin velocity
+    public double english;  // cue-ball side spin, -1 (left) .. 1 (right)
 
     // Events of the current shot.
     public int firstHit = -1;
@@ -36,6 +47,11 @@ public final class World {
         System.arraycopy(vx, 0, c.vx, 0, N);
         System.arraycopy(vy, 0, c.vy, 0, N);
         System.arraycopy(on, 0, c.on, 0, N);
+        System.arraycopy(rollX, 0, c.rollX, 0, N);
+        System.arraycopy(rollY, 0, c.rollY, 0, N);
+        c.wx = wx;
+        c.wy = wy;
+        c.english = english;
         c.firstHit = firstHit;
         c.railAfterContact = railAfterContact;
         System.arraycopy(pocketOrder, 0, c.pocketOrder, 0, N);
@@ -54,14 +70,26 @@ public final class World {
         for (int i = 0; i < N; i++) {
             if (on[i] && (vx[i] != 0 || vy[i] != 0)) return true;
         }
-        return false;
+        return on[0] && (wx != 0 || wy != 0);
     }
 
     public void shoot(double angle, double power) {
+        shoot(angle, power, 0, 0);
+    }
+
+    /**
+     * spinX: side spin, -1 left .. 1 right. spinY: -1 full draw (low) .. 1 full follow (high).
+     * A centre hit (0, 0) leaves the ball rolling naturally.
+     */
+    public void shoot(double angle, double power, double spinX, double spinY) {
         resetEvents();
         double v = Math.max(0, Math.min(1, power)) * MAX_SPEED;
         vx[0] = Math.cos(angle) * v;
         vy[0] = Math.sin(angle) * v;
+        double f = spinY >= 0 ? 1 + 1.4 * spinY : 1 + 2.8 * spinY;
+        wx = vx[0] * f;
+        wy = vy[0] * f;
+        english = Math.max(-1, Math.min(1, spinX));
     }
 
     /** Runs the current shot to the end. Returns false if it hit the step limit. */
@@ -71,6 +99,7 @@ public final class World {
             step();
         }
         for (int i = 0; i < N; i++) { vx[i] = 0; vy[i] = 0; }
+        wx = wy = 0;
         return false;
     }
 
@@ -82,6 +111,7 @@ public final class World {
             double s = Math.abs(vx[i]) + Math.abs(vy[i]);
             if (s > maxV) maxV = s;
         }
+        if (on[0]) maxV = Math.max(maxV, Math.abs(wx) + Math.abs(wy));
         if (maxV == 0) return;
         int sub = Math.max(1, (int) Math.ceil(maxV * DT / (R * 0.4)));
         double h = DT / sub;
@@ -93,6 +123,13 @@ public final class World {
             if (!on[i]) continue;
             x[i] += vx[i] * h;
             y[i] += vy[i] * h;
+            if (i == 0) {
+                rollX[0] += wx * h;
+                rollY[0] += wy * h;
+            } else {
+                rollX[i] += vx[i] * h;
+                rollY[i] += vy[i] * h;
+            }
         }
         for (int i = 0; i < N; i++) {
             if (!on[i]) continue;
@@ -102,6 +139,7 @@ public final class World {
                     on[i] = false;
                     vx[i] = 0;
                     vy[i] = 0;
+                    if (i == 0) { wx = wy = 0; english = 0; }
                     pocketOrder[pocketCount] = i;
                     pocketWhere[pocketCount] = p;
                     pocketCount++;
@@ -140,38 +178,102 @@ public final class World {
         }
         for (int i = 0; i < N; i++) {
             if (!on[i]) continue;
-            if (x[i] < R) {
-                x[i] = R;
-                if (vx[i] < 0) { vx[i] = -vx[i] * RAIL_E; vy[i] *= RAIL_TANGENT; rail(); }
-            } else if (x[i] > W - R) {
-                x[i] = W - R;
-                if (vx[i] > 0) { vx[i] = -vx[i] * RAIL_E; vy[i] *= RAIL_TANGENT; rail(); }
-            }
-            if (y[i] < R) {
-                y[i] = R;
-                if (vy[i] < 0) { vy[i] = -vy[i] * RAIL_E; vx[i] *= RAIL_TANGENT; rail(); }
-            } else if (y[i] > H - R) {
-                y[i] = H - R;
-                if (vy[i] > 0) { vy[i] = -vy[i] * RAIL_E; vx[i] *= RAIL_TANGENT; rail(); }
-            }
-            double s = Math.sqrt(vx[i] * vx[i] + vy[i] * vy[i]);
-            if (s == 0) continue;
-            double ns = s - (FRICTION_A + FRICTION_K * s) * h;
-            if (ns < STOP_SPEED) {
-                vx[i] = 0;
-                vy[i] = 0;
-            } else {
-                vx[i] *= ns / s;
-                vy[i] *= ns / s;
-            }
+            cushions(i);
+            if (i == 0) cueFriction(h);
+            else rollFriction(i, h);
+        }
+        english *= 1 - 0.3 * h;
+    }
+
+    private void cushions(int i) {
+        boolean cue = i == 0;
+        if (x[i] < R) {
+            x[i] = R;
+            if (vx[i] < 0) bounce(i, true, cue);
+        } else if (x[i] > W - R) {
+            x[i] = W - R;
+            if (vx[i] > 0) bounce(i, true, cue);
+        }
+        if (y[i] < R) {
+            y[i] = R;
+            if (vy[i] < 0) bounce(i, false, cue);
+        } else if (y[i] > H - R) {
+            y[i] = H - R;
+            if (vy[i] > 0) bounce(i, false, cue);
         }
     }
 
-    private void rail() {
+    /** Rebound off a cushion. vertical = the left or right cushion. */
+    private void bounce(int i, boolean vertical, boolean cue) {
+        double s = Math.sqrt(vx[i] * vx[i] + vy[i] * vy[i]);
+        double rightX = s > 0 ? -vy[i] / s : 0, rightY = s > 0 ? vx[i] / s : 0;
+        if (vertical) {
+            double vn = Math.abs(vx[i]);
+            vx[i] = -vx[i] * RAIL_E;
+            vy[i] *= RAIL_TANGENT;
+            if (cue) {
+                wx = -wx * RAIL_E;
+                wy *= RAIL_TANGENT;
+                double kick = english * ENGLISH * vn * Math.signum(rightY);
+                vy[i] += kick;
+                wy += kick;
+                english *= 0.4;
+            }
+        } else {
+            double vn = Math.abs(vy[i]);
+            vy[i] = -vy[i] * RAIL_E;
+            vx[i] *= RAIL_TANGENT;
+            if (cue) {
+                wy = -wy * RAIL_E;
+                wx *= RAIL_TANGENT;
+                double kick = english * ENGLISH * vn * Math.signum(rightX);
+                vx[i] += kick;
+                wx += kick;
+                english *= 0.4;
+            }
+        }
         if (firstHit >= 0) railAfterContact = true;
     }
 
-    /** Distance a ball rolls before stopping, ignoring rails. */
+    private void rollFriction(int i, double h) {
+        double s = Math.sqrt(vx[i] * vx[i] + vy[i] * vy[i]);
+        if (s == 0) return;
+        double ns = s - (FRICTION_A + FRICTION_K * s) * h;
+        if (ns < STOP_SPEED) {
+            vx[i] = 0;
+            vy[i] = 0;
+        } else {
+            vx[i] *= ns / s;
+            vy[i] *= ns / s;
+        }
+    }
+
+    private void cueFriction(double h) {
+        double sx = vx[0] - wx, sy = vy[0] - wy;
+        double slide = Math.sqrt(sx * sx + sy * sy);
+        if (slide > 0) {
+            double dv = SLIDE_A * h;
+            if (3.5 * dv >= slide) {
+                // Sliding ends: settle into natural roll (linear + 2/5 of spin momentum is conserved).
+                double nx = (vx[0] + 0.4 * wx) / 1.4, ny = (vy[0] + 0.4 * wy) / 1.4;
+                vx[0] = wx = nx;
+                vy[0] = wy = ny;
+            } else {
+                sx /= slide;
+                sy /= slide;
+                vx[0] -= dv * sx;
+                vy[0] -= dv * sy;
+                wx += 2.5 * dv * sx;
+                wy += 2.5 * dv * sy;
+                return;
+            }
+        }
+        rollFriction(0, h);
+        wx = vx[0];
+        wy = vy[0];
+    }
+
+    /** Distance a rolling ball travels before stopping, ignoring rails. */
     public static double rollDistance(double v) {
         double a = FRICTION_A, k = FRICTION_K;
         return (v - (a / k) * Math.log(1 + k * v / a)) / k;

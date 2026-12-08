@@ -18,15 +18,17 @@ public final class AI {
     private static final double[] POWER_NOISE = {0.15, 0.1, 0.06, 0.03, 0.01};
     private static final int[] SIM_CANDIDATES = {0, 3, 8, 16, 28};
     private static final int[] SAFETY_ANGLES = {24, 36, 60, 96, 144};
+    private static final double[][] SPINS = {{0}, {0}, {0}, {0, 0.5, -0.6}, {0, 0.6, -0.4, -0.8}};
 
     public static final class Shot {
         public double angle, power;
         public double cx = -1, cy = -1;   // cue-ball placement when the AI has ball in hand
         public int called = -1;
+        public double spinX, spinY;
     }
 
     private static final class Cand {
-        double cx, cy, angle, power, score;
+        double cx, cy, angle, power, score, spin;
         int target, pocket;
         double eval;
     }
@@ -71,13 +73,15 @@ public final class AI {
             for (int i = 0; i < n; i++) {
                 Cand c = cands.get(i);
                 for (double f : factors) {
-                    double pw = Math.min(1, c.power * f);
-                    double e = evaluate(g, me, c.cx, c.cy, c.angle, pw, c.target == 8 ? c.pocket : -1);
-                    if (best == null || e > best.eval) {
-                        Cand b = new Cand();
-                        b.cx = c.cx; b.cy = c.cy; b.angle = c.angle; b.power = pw;
-                        b.target = c.target; b.pocket = c.pocket; b.eval = e;
-                        best = b;
+                    for (double sp : SPINS[li]) {
+                        double pw = Math.min(1, c.power * f * (sp < 0 ? 1.15 : 1));
+                        double e = evaluate(g, me, c.cx, c.cy, c.angle, pw, sp, c.target == 8 ? c.pocket : -1);
+                        if (best == null || e > best.eval) {
+                            Cand b = new Cand();
+                            b.cx = c.cx; b.cy = c.cy; b.angle = c.angle; b.power = pw; b.spin = sp;
+                            b.target = c.target; b.pocket = c.pocket; b.eval = e;
+                            best = b;
+                        }
                     }
                 }
             }
@@ -106,6 +110,7 @@ public final class AI {
         if (g.ballInHand) { s.cx = best.cx; s.cy = best.cy; }
         s.angle = best.angle + Math.toRadians(rnd.nextGaussian() * ANGLE_NOISE_DEG[li]);
         s.power = Math.max(0.05, Math.min(1, best.power * (1 + rnd.nextGaussian() * POWER_NOISE[li])));
+        s.spinY = best.spin;
         if (g.targetIsEight(me)) {
             if (best.target == 8 && best.pocket >= 0) s.called = best.pocket;
             else {
@@ -119,14 +124,14 @@ public final class AI {
     }
 
     /** Simulates a shot on a copy of the game and scores the result for player me. */
-    private double evaluate(Game g, int me, double cx, double cy, double angle, double power, int called) {
+    private double evaluate(Game g, int me, double cx, double cy, double angle, double power, double spin, int called) {
         Game c = g.copy();
         if (g.ballInHand) { c.w.x[0] = cx; c.w.y[0] = cy; }
         if (called < 0 && c.targetIsEight(me)) {
             World.Aim a = c.w.predict(angle);
             called = a.hit == 8 ? Game.bestPocketFor(c.w.x[8], c.w.y[8], a.ox, a.oy) : 0;
         }
-        c.beginShot(angle, power);
+        c.beginShot(angle, power, 0, spin);
         c.w.simulate();
         c.endShot(called);
         if (c.winner == me) return 10000;
@@ -149,7 +154,7 @@ public final class AI {
         for (int i = 0; i < angles; i++) {
             double a = off + i * Math.PI * 2 / angles;
             for (double pw : powers) {
-                double e = evaluate(g, me, cx, cy, a, pw, -1);
+                double e = evaluate(g, me, cx, cy, a, pw, 0, -1);
                 if (best == null || e > best.eval) {
                     best = new Cand();
                     best.cx = cx; best.cy = cy; best.angle = a; best.power = pw; best.eval = e;

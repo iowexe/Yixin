@@ -121,11 +121,15 @@ public final class Game {
     }
 
     public void beginShot(double angle, double power) {
+        beginShot(angle, power, 0, 0);
+    }
+
+    public void beginShot(double angle, double power, double spinX, double spinY) {
         shotTargetEight = targetIsEight(current);
         shotGroup = group[current];
         ballInHand = false;
         kitchen = false;
-        w.shoot(angle, power);
+        w.shoot(angle, power, spinX, spinY);
     }
 
     private boolean legalFirstHit(int id) {
