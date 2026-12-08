@@ -122,7 +122,8 @@ public final class HudView extends View {
                 float hgt = map.heightAt(x, z);
                 if (hgt >= GameMap.WALL) continue;
                 int site = map.site[z * map.w + x];
-                p.setColor(hgt > 0 ? 0xCC6B5A40 : site == 1 ? 0xCC8A5A4A : site == 2 ? 0xCC5A6A8A : 0xCCB8A88A);
+                int obs = map.obstacle[z * map.w + x];
+                p.setColor(obs != 0 ? 0xCC6B5A40 : hgt > 0 ? 0xCCD8C8A0 : site == 1 ? 0xCC8A5A4A : site == 2 ? 0xCC5A6A8A : 0xCCB8A88A);
                 c.drawRect(ox + x * cell, oy + z * cell, ox + (x + 1) * cell + 0.5f, oy + (z + 1) * cell + 0.5f, p);
             }
         }
@@ -131,8 +132,8 @@ public final class HudView extends View {
         t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setTextSize(cell * 5);
         t.setTextAlign(Paint.Align.CENTER);
-        c.drawText("A", ox + 10.5f * cell, oy + 10 * cell, t);
-        c.drawText("B", ox + 50.5f * cell, oy + 10 * cell, t);
+        c.drawText("A", ox + map.siteCenter[0][0] * cell, oy + (map.siteCenter[0][1] + 2) * cell, t);
+        c.drawText("B", ox + map.siteCenter[1][0] * cell, oy + (map.siteCenter[1][1] + 2) * cell, t);
     }
 
     // ------------------------------------------------------------------ game flow

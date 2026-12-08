@@ -208,11 +208,10 @@ public final class Bot {
         float lx, lz;
         if (!Float.isNaN(alertX) && m.time - alertTime < 6) { lx = alertX; lz = alertZ; }
         else if (me.team == Player.CT && !m.bombPlanted) {
-            float[] h = m.map.ctHolds[holdIdx];
-            lx = h[0] + (me.x < 20 ? -2 : me.x > 40 ? 2 : 0);
-            lz = h[1] + 12;
+            float[] l = m.map.ctHoldLook[holdIdx];
+            lx = l[0]; lz = l[1];
         } else if (me.team == Player.T && m.bombPlanted) {
-            lx = 30; lz = 5;
+            lx = m.map.ctSide[0]; lz = m.map.ctSide[1];
         } else return;
         turnTo((float) Math.atan2(lx - me.x, -(lz - me.z)), 0, dt * 0.6f);
     }
@@ -262,10 +261,16 @@ public final class Bot {
         float dx = bx - ax, dz = bz - az;
         float d = (float) Math.sqrt(dx * dx + dz * dz);
         int n = (int) (d / 0.25f) + 1;
+        float prev = m.map.heightAt((int) Math.floor(ax), (int) Math.floor(az));
         for (int i = 0; i <= n; i++) {
             float t = i / (float) n;
             float x = ax + dx * t, z = az + dz * t;
-            if (m.map.blocked(x, z, Player.RADIUS + 0.12f, 0, 0.1f)) return false;
+            int cx = (int) Math.floor(x), cz = (int) Math.floor(z);
+            if (!m.map.walkable(cx, cz)) return false;
+            float g = m.map.heightAt(cx, cz);
+            if (Math.abs(g - prev) > 0.45f) return false;
+            if (m.map.blocked(x, z, Player.RADIUS + 0.12f, g, 0.45f)) return false;
+            prev = g;
         }
         return true;
     }
@@ -312,7 +317,12 @@ public final class Bot {
             if (d < bestD) { bestD = d; best = o; }
         }
         if (best != null && me.team == Player.CT && !m.bombPlanted) {
-            int site = best.x < 22 ? 0 : best.x > 38 ? 1 : -1;
+            int site = -1;
+            float bestSite = 28 * 28;
+            for (int k = 0; k < 2; k++) {
+                float sx = best.x - m.map.siteCenter[k][0], sz = best.z - m.map.siteCenter[k][1];
+                if (sx * sx + sz * sz < bestSite) { bestSite = sx * sx + sz * sz; site = k; }
+            }
             if (site >= 0) { m.ctAlertSite = site; m.ctAlertTime = m.time; }
         }
         return best;

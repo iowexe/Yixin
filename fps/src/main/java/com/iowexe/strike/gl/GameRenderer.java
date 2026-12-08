@@ -18,7 +18,7 @@ import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
 public final class GameRenderer implements GLSurfaceView.Renderer {
-    private static final float SKY_R = 0.62f, SKY_G = 0.74f, SKY_B = 0.86f;
+    private static final float SKY_R = 0.78f, SKY_G = 0.8f, SKY_B = 0.82f;
     public static final float FOV = 62, FOV_SCOPED = 17;
 
     private final Input input;
@@ -151,7 +151,7 @@ public final class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUniform3f(sh.uLight, -0.42f, -0.82f, -0.38f);
         GLES20.glUniform3f(sh.uCam, camX, camY, camZ);
         GLES20.glUniform3f(sh.uFog, SKY_R, SKY_G, SKY_B);
-        GLES20.glUniform1f(sh.uFogDensity, 0.016f);
+        GLES20.glUniform1f(sh.uFogDensity, 0.011f);
 
         Matrix.setIdentityM(model, 0);
         setModel(model, 1, 1, 1, false);
@@ -378,48 +378,67 @@ public final class GameRenderer implements GLSurfaceView.Renderer {
         for (int z = 0; z < map.h; z++) {
             for (int x = 0; x < map.w; x++) {
                 float hgt = map.heightAt(x, z);
-                float v = 0.92f + 0.12f * hash(x, z);
+                float v = 0.9f + 0.14f * hash(x, z);
+                int i = z * map.w + x;
                 if (hgt >= W) {
-                    boolean any = false;
-                    int faces = Mesh.TOP;
-                    if (map.heightAt(x, z - 1) < W) { faces |= Mesh.NORTH; any = true; }
-                    if (map.heightAt(x, z + 1) < W) { faces |= Mesh.SOUTH; any = true; }
-                    if (map.heightAt(x - 1, z) < W) { faces |= Mesh.WEST; any = true; }
-                    if (map.heightAt(x + 1, z) < W) { faces |= Mesh.EAST; any = true; }
-                    if (!any) {
-                        mesh.box(x, 0, z, x + 1, W, z + 1, 0.66f * v, 0.57f * v, 0.42f * v, Mesh.TOP, 1);
-                        continue;
+                    int faces = 0;
+                    if (map.heightAt(x, z - 1) < hgt) faces |= Mesh.NORTH;
+                    if (map.heightAt(x, z + 1) < hgt) faces |= Mesh.SOUTH;
+                    if (map.heightAt(x - 1, z) < hgt) faces |= Mesh.WEST;
+                    if (map.heightAt(x + 1, z) < hgt) faces |= Mesh.EAST;
+                    boolean pillar = hgt >= 5.5f;
+                    if (faces != 0) {
+                        // Sandstone blocks in courses: a darker base, banded layers, a lighter cap.
+                        float r = pillar ? 0.86f : 0.82f, g = pillar ? 0.78f : 0.7f, b = pillar ? 0.64f : 0.5f;
+                        mesh.box(x, 0, z, x + 1, 0.6f, z + 1, r * 0.72f * v, g * 0.72f * v, b * 0.72f * v, faces, 0.7f);
+                        for (float y = 0.6f; y < hgt - 0.3f; y += 0.8f) {
+                            float c = (((int) (y / 0.8f) + x + z) & 1) == 0 ? 1f : 0.93f;
+                            float top = Math.min(hgt - 0.3f, y + 0.8f);
+                            mesh.box(x, y, z, x + 1, top, z + 1, r * v * c, g * v * c, b * v * c, faces, 0.9f);
+                        }
+                        mesh.box(x - 0.02f, hgt - 0.3f, z - 0.02f, x + 1.02f, hgt, z + 1.02f,
+                                r * 1.08f * v, g * 1.08f * v, b * 1.06f * v, faces, 0.85f);
                     }
-                    int band = (z / 3 + x / 3) % 2;
-                    float c = band == 0 ? 1f : 0.95f;
-                    mesh.box(x, 0, z, x + 1, W, z + 1, 0.84f * v * c, 0.73f * v * c, 0.53f * v * c, faces & ~Mesh.TOP, 0.62f);
-                    mesh.box(x, 0, z, x + 1, W, z + 1, 0.7f * v, 0.6f * v, 0.44f * v, Mesh.TOP, 1);
+                    mesh.box(x, 0, z, x + 1, hgt, z + 1, 0.7f * v, 0.6f * v, 0.44f * v, Mesh.TOP, 1);
                     continue;
                 }
-                float fr = 0.77f * v, fg = 0.67f * v, fb = 0.48f * v;
-                int site = map.site[z * map.w + x];
-                if (site != 0) { fr *= 1.04f; fg *= 0.93f; fb *= 0.86f; }
-                if (((x + z) & 1) == 0) { fr *= 0.97f; fg *= 0.97f; fb *= 0.97f; }
+                int site = map.site[i];
+                int obs = map.obstacle[i];
                 if (hgt > 0) {
                     int faces = Mesh.TOP;
                     if (map.heightAt(x, z - 1) < hgt) faces |= Mesh.NORTH;
                     if (map.heightAt(x, z + 1) < hgt) faces |= Mesh.SOUTH;
                     if (map.heightAt(x - 1, z) < hgt) faces |= Mesh.WEST;
                     if (map.heightAt(x + 1, z) < hgt) faces |= Mesh.EAST;
-                    float cr = 0.56f * v, cg = 0.38f * v, cb = 0.2f * v;
-                    mesh.box(x + 0.02f, 0, z + 0.02f, x + 0.98f, hgt, z + 0.98f, cr, cg, cb, faces & ~Mesh.TOP, 0.7f);
-                    mesh.box(x + 0.02f, 0, z + 0.02f, x + 0.98f, hgt, z + 0.98f, cr * 1.15f, cg * 1.15f, cb * 1.15f, Mesh.TOP, 1);
-                    // dark frame lines on the crate sides
-                    for (float yy = 0.48f; yy < hgt; yy += 1f) {
-                        mesh.box(x + 0.01f, yy, z + 0.01f, x + 0.99f, yy + 0.05f, z + 0.99f, cr * 0.6f, cg * 0.6f, cb * 0.6f,
-                                faces & ~Mesh.TOP, 1);
+                    if (obs == 1) {
+                        float cr = 0.56f * v, cg = 0.38f * v, cb = 0.2f * v;
+                        mesh.box(x + 0.02f, 0, z + 0.02f, x + 0.98f, hgt, z + 0.98f, cr, cg, cb, faces & ~Mesh.TOP, 0.7f);
+                        mesh.box(x + 0.02f, 0, z + 0.02f, x + 0.98f, hgt, z + 0.98f, cr * 1.15f, cg * 1.15f, cb * 1.15f, Mesh.TOP, 1);
+                        for (float yy = 0.48f; yy < hgt; yy += 1f) {
+                            mesh.box(x + 0.01f, yy, z + 0.01f, x + 0.99f, yy + 0.05f, z + 0.99f, cr * 0.6f, cg * 0.6f, cb * 0.6f,
+                                    faces & ~Mesh.TOP, 1);
+                        }
+                    } else if (obs == 2) {
+                        // Broken low stone wall
+                        float top = hgt - 0.12f * hash(x + 7, z + 3);
+                        mesh.box(x, 0, z, x + 1, top, z + 1, 0.74f * v, 0.64f * v, 0.48f * v, faces, 0.72f);
+                    } else {
+                        // Platform or step: worn stone slabs
+                        float c = ((x + z) & 1) == 0 ? 1f : 0.95f;
+                        mesh.box(x, 0, z, x + 1, hgt, z + 1, 0.8f * v * c, 0.73f * v * c, 0.6f * v * c, faces, 0.75f);
                     }
                     continue;
                 }
+                float fr = 0.8f * v, fg = 0.68f * v, fb = 0.47f * v;
+                if (site != 0) {
+                    // Stone paving on the bomb sites
+                    boolean tile = ((x / 2 + z / 2) & 1) == 0;
+                    float c = tile ? 0.96f : 1.04f;
+                    fr = 0.76f * v * c; fg = 0.69f * v * c; fb = 0.56f * v * c;
+                }
                 mesh.box(x, -0.1f, z, x + 1, 0, z + 1, fr, fg, fb, Mesh.TOP, 1);
-                if (site != 0 && x % 4 == 0 && z % 4 == 0) {
-                    // Painted site marks
-                    mesh.box(x + 0.2f, 0.001f, z + 0.2f, x + 0.8f, 0.004f, z + 0.8f, 0.75f, 0.25f, 0.15f, Mesh.TOP, 1);
+                if (site != 0 && x % 5 == 0 && z % 5 == 0) {
+                    mesh.box(x + 0.25f, 0.001f, z + 0.25f, x + 0.75f, 0.004f, z + 0.75f, 0.72f, 0.22f, 0.14f, Mesh.TOP, 1);
                 }
             }
         }

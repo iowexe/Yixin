@@ -11,70 +11,110 @@ import java.util.PriorityQueue;
  */
 public final class GameMap {
     public static final float WALL = 4f;
-    public final int w = 60, h = 50;
+    public final int w = 100, h = 84;
     public final float[] height = new float[w * h];
+    /** 0 floor/platform/stairs, 1 wooden crate, 2 low stone wall. Crates and low walls must be jumped. */
+    public final byte[] obstacle = new byte[w * h];
     /** 0 none, 1 bomb site A, 2 bomb site B. */
     public final byte[] site = new byte[w * h];
     /** 1 T spawn area, 2 CT spawn area (buy zones). */
     public final byte[] spawnZone = new byte[w * h];
 
     public final float[][] tSpawns, ctSpawns;
-    /** Plant spots on A and B, and the spots each side moves to. */
-    public final float[][] siteCenter = {{10.5f, 8.5f}, {50.5f, 8.5f}};
-    /** Places CTs hold: A, A, B, B, mid. */
+    /** Plant spots on A (temple) and B (market). */
+    public final float[][] siteCenter = {{16.5f, 19.5f}, {73.5f, 66.5f}};
+    /** Places CTs hold: A, A, B, B, mid; and where each one watches. */
     public final float[][] ctHolds = {
-            {9.5f, 12.5f}, {14.5f, 5.5f}, {49.5f, 12.5f}, {53.5f, 10.5f}, {30.5f, 11.5f}
+            {12.5f, 23.5f}, {30.5f, 19.5f}, {68.5f, 62.5f}, {84.5f, 64.5f}, {50.5f, 24.5f}
     };
+    public final float[][] ctHoldLook = {
+            {11f, 32f}, {35f, 30f}, {63f, 54f}, {62f, 74f}, {50f, 36f}
+    };
+    /** Where Ts watch from after planting. */
+    public final float[] ctSide = {85f, 10f};
 
+    /**
+     * Original desert-ruins layout. Ts start in the caravan camp (south-west), CTs in the fort
+     * (north-east). Bomb site A is the temple (north-west), B the market (south-east).
+     */
     public GameMap() {
         Arrays.fill(height, WALL);
-        // Spawns
-        carve(26, 2, 34, 8);           // CT spawn
-        carve(24, 41, 36, 47);         // T spawn
-        // Bomb sites
-        carve(4, 3, 16, 14);           // A
-        carve(44, 3, 56, 14);          // B
-        // CT routes to the sites
-        carve(16, 4, 26, 7);
-        carve(34, 4, 44, 7);
-        // Mid
-        carve(28, 8, 32, 41);
-        // Long A: T spawn west, then north up to A
-        carve(6, 42, 24, 45);
-        carve(4, 14, 8, 45);
-        // Short A (catwalk) from mid
-        carve(18, 20, 28, 23);
-        carve(14, 14, 18, 23);
-        // B tunnels from T spawn
-        carve(36, 38, 48, 41);
-        carve(46, 24, 50, 41);
-        carve(42, 18, 54, 24);
-        carve(48, 14, 52, 18);
-        // Lower mid connector to the tunnels
-        carve(32, 28, 46, 31);
+        carve(6, 62, 22, 78);          // T caravan camp
+        carve(76, 4, 94, 18);          // CT fort
+        carve(6, 4, 32, 26);           // A: temple
+        carve(64, 58, 92, 78);         // B: market
+        carve(38, 32, 62, 50);         // central ruins plaza
+        // Canyon: T camp north to the temple, with two bends
+        carve(12, 44, 18, 62);
+        carve(8, 36, 18, 44);
+        carve(8, 26, 14, 36);
+        // Lower road: T camp to the plaza
+        carve(18, 52, 40, 58);
+        carve(38, 50, 44, 58);
+        // Canal: along the south edge to the market
+        carve(22, 72, 64, 77);
+        // Temple stairs: plaza to the temple
+        carve(32, 22, 38, 36);
+        // Bazaar alley: plaza to the market
+        carve(60, 50, 66, 60);
+        // Rampart: fort west to the temple
+        carve(32, 7, 76, 12);
+        // Fort road: fort south to the market
+        carve(84, 18, 90, 58);
+        // Fort to plaza
+        carve(62, 28, 84, 33);
+        // Well room: rampart down to the plaza
+        carve(46, 12, 52, 32);
 
-        // Mid doors: two staggered walls so you can't see from spawn to spawn.
-        wall(28, 26, 30, 26);
-        wall(31, 33, 32, 33);
+        // Raised floors with steps (0.4 m per step, walkable)
+        level(12, 8, 20, 13, 1.2f);  level(12, 14, 20, 14, 0.8f);  level(12, 15, 20, 15, 0.4f);   // altar
+        level(44, 38, 56, 42, 1.2f);  level(44, 43, 56, 43, 0.8f);  level(44, 44, 56, 44, 0.4f);  // colonnade
+        level(44, 37, 56, 37, 0.8f);  level(44, 36, 56, 36, 0.4f);
+        level(80, 70, 90, 76, 1.2f);  level(80, 69, 90, 69, 0.8f);  level(80, 68, 90, 68, 0.4f);  // market stage
 
-        // Site markings (plantable areas)
-        mark(site, 5, 4, 15, 13, (byte) 1);
-        mark(site, 45, 4, 55, 13, (byte) 2);
-        mark(spawnZone, 24, 41, 36, 47, (byte) 1);
-        mark(spawnZone, 26, 2, 34, 8, (byte) 2);
+        // Pillars
+        int[][] pillars = {{40, 34}, {40, 48}, {60, 34}, {60, 48}, {70, 62}, {70, 70}, {76, 62}, {76, 70},
+                {24, 8}, {24, 18}, {28, 8}, {28, 18}};
+        for (int[] p : pillars) height[p[1] * w + p[0]] = 5.5f;
 
-        // Cover
-        crate(8, 7, 2); crate(9, 7, 2); crate(8, 8, 1); crate(12, 10, 1); crate(13, 10, 1);
-        crate(12, 5, 2); crate(6, 11, 1); crate(15, 12, 2);
-        crate(48, 7, 2); crate(49, 7, 2); crate(48, 8, 1); crate(52, 10, 1); crate(53, 10, 1);
-        crate(52, 5, 2); crate(46, 11, 1); crate(55, 12, 2);
-        crate(28, 20, 2); crate(32, 24, 2); crate(30, 15, 1); crate(29, 33, 1);
-        crate(5, 30, 1); crate(7, 24, 2); crate(47, 33, 1); crate(49, 28, 2);
-        crate(20, 43, 1); crate(40, 39, 1); crate(44, 20, 1); crate(52, 21, 2);
-        crate(27, 5, 1); crate(33, 5, 1);
+        // Low stone walls
+        low(8, 22, 10, 22); low(26, 22, 28, 22); low(42, 46, 43, 46); low(57, 35, 58, 35);
+        low(40, 73, 41, 73); low(52, 76, 53, 76); low(66, 64, 67, 64); low(86, 62, 87, 62);
+        low(85, 40, 86, 40); low(14, 64, 15, 64); low(48, 52, 48, 54);
 
-        tSpawns = new float[][]{{27.5f, 44.5f}, {29.5f, 45.5f}, {31.5f, 44.5f}, {33.5f, 45.5f}, {30.5f, 43.0f}};
-        ctSpawns = new float[][]{{28.5f, 4.5f}, {30.5f, 3.5f}, {32.5f, 4.5f}, {29.5f, 6.5f}, {31.5f, 6.5f}};
+        // Crates
+        crate(9, 6, 2); crate(10, 6, 1); crate(30, 14, 1); crate(22, 24, 2);
+        crate(72, 74, 2); crate(73, 74, 1); crate(90, 60, 1); crate(66, 76, 1);
+        crate(50, 47, 1); crate(39, 41, 2); crate(13, 30, 1); crate(15, 50, 1);
+        crate(30, 55, 2); crate(78, 6, 1); crate(92, 16, 1); crate(30, 75, 1);
+        crate(58, 74, 2); crate(49, 20, 1); crate(72, 31, 1); crate(35, 28, 1);
+
+        // Ruined walls are uneven
+        for (int i = 0; i < w * h; i++) {
+            if (height[i] >= WALL && height[i] < 5.5f) {
+                int x = i % w, z = i / w;
+                int hsh = (x * 73856093) ^ (z / 3 * 19349663);
+                height[i] = 4f + ((hsh >>> 4) & 3) * 0.5f;
+            }
+        }
+
+        mark(site, 6, 4, 32, 26, (byte) 1);
+        mark(site, 64, 58, 92, 78, (byte) 2);
+        mark(spawnZone, 6, 62, 22, 78, (byte) 1);
+        mark(spawnZone, 76, 4, 94, 18, (byte) 2);
+
+        tSpawns = new float[][]{{10.5f, 70.5f}, {13.5f, 72.5f}, {16.5f, 70.5f}, {19.5f, 72.5f}, {14.5f, 75.5f}};
+        ctSpawns = new float[][]{{80.5f, 8.5f}, {83.5f, 10.5f}, {86.5f, 8.5f}, {89.5f, 10.5f}, {84.5f, 14.5f}};
+    }
+
+    private void level(int x0, int z0, int x1, int z1, float hgt) {
+        for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) if (height[z * w + x] < WALL) height[z * w + x] = hgt;
+    }
+
+    private void low(int x0, int z0, int x1, int z1) {
+        for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) {
+            if (height[z * w + x] < WALL) { height[z * w + x] = 1f; obstacle[z * w + x] = 2; }
+        }
     }
 
     private void carve(int x0, int z0, int x1, int z1) {
@@ -90,7 +130,7 @@ public final class GameMap {
     }
 
     private void crate(int x, int z, int hgt) {
-        if (height[z * w + x] < WALL) height[z * w + x] = hgt;
+        if (height[z * w + x] < WALL) { height[z * w + x] = hgt; obstacle[z * w + x] = 1; }
     }
 
     public float heightAt(int x, int z) {
@@ -174,13 +214,16 @@ public final class GameMap {
         return raycast(ax, ay, az, dx / d, dy / d, dz / d, d) >= d - 0.05f;
     }
 
+    /** Floor, platform or stairs: somewhere a bot can stand without jumping onto it. */
     public boolean walkable(int x, int z) {
-        return heightAt(x, z) == 0;
+        if (x < 0 || z < 0 || x >= w || z >= h) return false;
+        int i = z * w + x;
+        return height[i] < WALL && obstacle[i] == 0;
     }
 
-    /** Cell clearance: true if the cell and its 4 neighbours are floor (keeps bots off corners). */
-    private boolean roomy(int x, int z) {
-        return walkable(x, z);
+    /** Can a bot step from cell a to the neighbouring cell b? */
+    private boolean step(int ax, int az, int bx, int bz) {
+        return walkable(bx, bz) && Math.abs(heightAt(ax, az) - heightAt(bx, bz)) <= 0.45f;
     }
 
     /** A* over floor cells, 8-connected without corner cutting. Returns cell-centre waypoints. */
@@ -207,8 +250,8 @@ public final class GameMap {
             int cx = c % w, cz = c / w;
             for (int k = 0; k < 8; k++) {
                 int nx = cx + ddx[k], nz = cz + ddz[k];
-                if (!roomy(nx, nz)) continue;
-                if (k >= 4 && (!walkable(cx + ddx[k], cz) || !walkable(cx, cz + ddz[k]))) continue;
+                if (!step(cx, cz, nx, nz)) continue;
+                if (k >= 4 && (!step(cx, cz, cx + ddx[k], cz) || !step(cx, cz, cx, cz + ddz[k]))) continue;
                 int ni = nz * w + nx;
                 float cost = k >= 4 ? 1.4142f : 1f;
                 // Prefer cells away from walls.
