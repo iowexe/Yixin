@@ -32,8 +32,8 @@ import java.util.Random;
 public class GameView extends View {
     private static final int MENU = 0, PLAY = 1;
     private static final int IDLE = 0, MOVING = 1, AI_THINK = 2, AI_ANIM = 3, OVER = 4;
-    private static final int T_NONE = 0, T_AIM = 1, T_POWER = 2, T_FINE = 3, T_PLACE = 4, T_SPIN = 5;
-    private static final double RAIL = 80;
+    private static final int T_NONE = 0, T_AIM = 1, T_POWER = 2, T_FINE = 3, T_PLACE = 4, T_SPIN = 5, T_SPIN_TAP = 6, T_SPIN_OPENING = 7;
+    private static final double RAIL = 105;
 
     private static final int[] BALL_COLORS = {
             0xFFF4F1E6, 0xFFF2C200, 0xFF1E56C8, 0xFFD7261E, 0xFF5B2A86,
@@ -69,6 +69,10 @@ public class GameView extends View {
     private long lastNs;
 
     private final BallRenderer balls = new BallRenderer();
+    private final boolean[] prevOn = new boolean[World.N];
+    private final long[] dropAt = new long[World.N];
+    private final double[] dropX = new double[World.N], dropY = new double[World.N];
+    private final int[] dropPocket = new int[World.N];
     private double spinX, spinY;
     private boolean spinOpen;
     private float spinCx, spinCy, spinR;
@@ -122,6 +126,7 @@ public class GameView extends View {
         game = new Game();
         game.newRack(breaker, rnd);
         balls.reset(game.w, rnd);
+        for (int i = 0; i < World.N; i++) { prevOn[i] = game.w.on[i]; dropAt[i] = 0; }
         spinX = spinY = 0;
         spinOpen = false;
         phase = IDLE;
@@ -222,8 +227,10 @@ public class GameView extends View {
                 guard++;
             }
             balls.update(game.w);
+            trackDrops();
             if (!game.w.moving()) {
                 game.endShot(shotCalled);
+                for (int i = 0; i < World.N; i++) prevOn[i] = game.w.on[i];
                 afterShot();
             }
         } else if (phase == AI_ANIM && aiShot != null) {
@@ -279,6 +286,7 @@ public class GameView extends View {
         spinCy = hud * 0.5f;
         spinR = Math.min(hud * 0.4f, left * 0.32f);
         balls.setRadius((float) (R * sc));
+        for (int k = 0; k < 6; k++) holePaths[k] = null;
     }
 
     private float sx(double x) { return ox + (float) (x * sc); }
@@ -296,6 +304,7 @@ public class GameView extends View {
             drawMenu(c);
         } else {
             drawTable(c);
+            drawDropping(c);
             drawBalls(c);
             drawGuides(c);
             drawCue(c);
@@ -356,32 +365,113 @@ public class GameView extends View {
         c.drawText(label, r.centerX(), r.centerY() + text.getTextSize() * 0.35f, text);
     }
 
+    // Visual pocket holes (beyond the cushions) and cushion geometry, in table millimetres.
+    private static final double[][] HOLE = {
+            {-20, -20}, {W / 2, -36}, {W + 20, -20},
+            {-20, H + 20}, {W / 2, H + 36}, {W + 20, H + 20}
+    };
+    private static final double[] HOLE_R = {78, 66, 78, 78, 66, 78};
+    private static final double CUSH = 32;      // cushion width
+    private static final double JAW_C = 88;     // corner pocket mouth at the cushion nose
+    private static final double JAW_S = 78;     // half width of the side pocket mouth
+
+    private final Path[] holePaths = new Path[6];
+
+    private Path poly(double... pts) {
+        Path p = new Path();
+        p.moveTo(sx(pts[0]), sy(pts[1]));
+        for (int i = 2; i < pts.length; i += 2) p.lineTo(sx(pts[i]), sy(pts[i + 1]));
+        p.close();
+        return p;
+    }
+
+    /** Hole plus the throat between the cushion jaws, used to draw and to clip falling balls. */
+    private Path holePath(int k) {
+        if (holePaths[k] != null) return holePaths[k];
+        double hx = HOLE[k][0], hy = HOLE[k][1];
+        Path p;
+        if (k == 1 || k == 4) {
+            double s = k == 1 ? 1 : -1, y0 = k == 1 ? 0 : H;
+            p = poly(W / 2 - JAW_S, y0, W / 2 - JAW_S + 6, y0 - s * CUSH,
+                    W / 2 + JAW_S - 6, y0 - s * CUSH, W / 2 + JAW_S, y0);
+        } else {
+            double cx = hx < W / 2 ? 0 : W, cy = hy < H / 2 ? 0 : H;
+            double ix = cx == 0 ? 1 : -1, iy = cy == 0 ? 1 : -1;
+            p = poly(cx + ix * JAW_C, cy, cx + ix * (JAW_C - CUSH), cy - iy * CUSH,
+                    cx - ix * CUSH, cy + iy * (JAW_C - CUSH), cx, cy + iy * JAW_C);
+        }
+        Path circle = new Path();
+        circle.addCircle(sx(hx), sy(hy), (float) (HOLE_R[k] * sc), Path.Direction.CW);
+        p.op(circle, Path.Op.UNION);
+        holePaths[k] = p;
+        return p;
+    }
+
     private void drawTable(Canvas c) {
-        float railR = (float) (RAIL * sc * 0.6);
-        fill.setShader(new LinearGradient(0, tableTop, 0, tableBottom, 0xFF7A4724, 0xFF4E2B13, Shader.TileMode.CLAMP));
+        // Wooden rail
+        float railR = (float) (RAIL * sc * 0.55);
+        fill.setShader(new LinearGradient(0, tableTop, 0, tableBottom,
+                new int[]{0xFF8A5530, 0xFF6B3E1E, 0xFF4E2B13}, null, Shader.TileMode.CLAMP));
         c.drawRoundRect(tableLeft, tableTop, tableRight, tableBottom, railR, railR, fill);
         fill.setShader(null);
+        stroke.setColor(0x40000000);
+        stroke.setStrokeWidth(2 * dp);
+        c.drawRoundRect(tableLeft + dp, tableTop + dp, tableRight - dp, tableBottom - dp, railR, railR, stroke);
 
-        // Cushions and felt
-        float cush = (float) (RAIL * 0.28 * sc);
-        fill.setColor(0xFF15623A);
-        c.drawRect(sx(0) - cush, sy(0) - cush, sx(W) + cush, sy(H) + cush, fill);
+        // Pocket holes, darker towards the bottom to look deep
+        for (int k = 0; k < 6; k++) {
+            float hx = sx(HOLE[k][0]), hy = sy(HOLE[k][1]), hr = (float) (HOLE_R[k] * sc);
+            fill.setShader(new RadialGradient(hx, hy, hr * 1.15f,
+                    new int[]{0xFF000000, 0xFF060606, 0xFF2A2A2A},
+                    new float[]{0f, 0.62f, 1f}, Shader.TileMode.CLAMP));
+            c.drawPath(holePath(k), fill);
+            fill.setShader(null);
+            stroke.setColor(0xFF1A1208);
+            stroke.setStrokeWidth((float) (6 * sc));
+            c.drawCircle(hx, hy, hr, stroke);
+        }
+
+        // Felt, with the corners cut off at the pocket mouths
+        Path felt = poly(JAW_C, 0, W - JAW_C, 0, W, JAW_C, W, H - JAW_C,
+                W - JAW_C, H, JAW_C, H, 0, H - JAW_C, 0, JAW_C);
         fill.setShader(new RadialGradient(sx(W / 2), sy(H / 2), (float) (W * sc * 0.6),
-                0xFF23874F, 0xFF186A3C, Shader.TileMode.CLAMP));
-        c.drawRect(sx(0), sy(0), sx(W), sy(H), fill);
+                0xFF23874F, 0xFF176538, Shader.TileMode.CLAMP));
+        c.drawPath(felt, fill);
         fill.setShader(null);
+
+        // Cushions, angled into each pocket
+        double t = CUSH, mc = JAW_C, ms = JAW_S;
+        Path[] cushions = {
+                poly(mc, 0, W / 2 - ms, 0, W / 2 - ms + 6, -t, mc - t, -t),
+                poly(W / 2 + ms, 0, W - mc, 0, W - mc + t, -t, W / 2 + ms - 6, -t),
+                poly(mc, H, W / 2 - ms, H, W / 2 - ms + 6, H + t, mc - t, H + t),
+                poly(W / 2 + ms, H, W - mc, H, W - mc + t, H + t, W / 2 + ms - 6, H + t),
+                poly(0, mc, 0, H - mc, -t, H - mc + t, -t, mc - t),
+                poly(W, mc, W, H - mc, W + t, H - mc + t, W + t, mc - t),
+        };
+        fill.setColor(0xFF125A33);
+        for (Path p : cushions) c.drawPath(p, fill);
+        stroke.setColor(0xFF2E9E5E);
+        stroke.setStrokeWidth(1.2f * dp);
+        c.drawLine(sx(mc), sy(0), sx(W / 2 - ms), sy(0), stroke);
+        c.drawLine(sx(W / 2 + ms), sy(0), sx(W - mc), sy(0), stroke);
+        c.drawLine(sx(mc), sy(H), sx(W / 2 - ms), sy(H), stroke);
+        c.drawLine(sx(W / 2 + ms), sy(H), sx(W - mc), sy(H), stroke);
+        c.drawLine(sx(0), sy(mc), sx(0), sy(H - mc), stroke);
+        c.drawLine(sx(W), sy(mc), sx(W), sy(H - mc), stroke);
 
         // Diamonds
         fill.setColor(0xFFE8DCC0);
         float dr = 2.2f * dp;
+        double dm = (RAIL + CUSH) / 2;
         for (int i = 1; i < 8; i++) {
             if (i == 4) continue;
-            c.drawCircle(sx(W * i / 8), sy(-RAIL * 0.6), dr, fill);
-            c.drawCircle(sx(W * i / 8), sy(H + RAIL * 0.6), dr, fill);
+            c.drawCircle(sx(W * i / 8), sy(-dm), dr, fill);
+            c.drawCircle(sx(W * i / 8), sy(H + dm), dr, fill);
         }
         for (int i = 1; i < 4; i++) {
-            c.drawCircle(sx(-RAIL * 0.6), sy(H * i / 4), dr, fill);
-            c.drawCircle(sx(W + RAIL * 0.6), sy(H * i / 4), dr, fill);
+            c.drawCircle(sx(-dm), sy(H * i / 4), dr, fill);
+            c.drawCircle(sx(W + dm), sy(H * i / 4), dr, fill);
         }
 
         // Head string and foot spot
@@ -391,12 +481,6 @@ public class GameView extends View {
         fill.setColor(0x55FFFFFF);
         c.drawCircle(sx(Table.FOOT_X), sy(H / 2), 2 * dp, fill);
 
-        // Pockets
-        for (int p = 0; p < POCKETS.length; p++) {
-            fill.setColor(0xFF0A0A0A);
-            c.drawCircle(sx(POCKETS[p][0]), sy(POCKETS[p][1]), (float) (POCKET_R[p] * sc * 1.05), fill);
-        }
-
         boolean showCall = game.winner < 0 && phase != MOVING && game.targetIsEight(game.current)
                 && (phase == IDLE || phase == AI_ANIM) && !game.breakShot;
         if (showCall) {
@@ -404,8 +488,44 @@ public class GameView extends View {
             if (p >= 0) {
                 stroke.setColor(0xFFFFD54F);
                 stroke.setStrokeWidth(3 * dp);
-                c.drawCircle(sx(POCKETS[p][0]), sy(POCKETS[p][1]), (float) (POCKET_R[p] * sc * 1.25), stroke);
+                c.drawCircle(sx(HOLE[p][0]), sy(HOLE[p][1]), (float) (HOLE_R[p] * sc * 1.12), stroke);
             }
+        }
+    }
+
+    /** Balls that just dropped slide into the hole and shrink, clipped to the pocket. */
+    private void drawDropping(Canvas c) {
+        long now = System.nanoTime();
+        float r = (float) (R * sc);
+        for (int i = 0; i < World.N; i++) {
+            if (dropAt[i] == 0) continue;
+            double t = (now - dropAt[i]) / 0.35e9;
+            if (t >= 1) { dropAt[i] = 0; continue; }
+            int k = dropPocket[i];
+            double e = t * t;
+            float bx = sx(dropX[i] + (HOLE[k][0] - dropX[i]) * e);
+            float by = sy(dropY[i] + (HOLE[k][1] - dropY[i]) * e);
+            c.save();
+            c.clipPath(holePath(k));
+            float s = (float) (1 - 0.4 * t);
+            c.scale(s, s, bx, by);
+            balls.draw(c, i, bx, by, text, (int) (255 * (1 - 0.6 * t)));
+            c.restore();
+        }
+    }
+
+    private void trackDrops() {
+        World w = game.w;
+        for (int i = 0; i < World.N; i++) {
+            if (prevOn[i] && !w.on[i]) {
+                int k = 0;
+                for (int j = 0; j < w.pocketCount; j++) if (w.pocketOrder[j] == i) k = w.pocketWhere[j];
+                dropAt[i] = System.nanoTime();
+                dropX[i] = w.x[i];
+                dropY[i] = w.y[i];
+                dropPocket[i] = k;
+            }
+            prevOn[i] = w.on[i];
         }
     }
 
@@ -419,7 +539,7 @@ public class GameView extends View {
         }
         for (int i = World.N - 1; i >= 0; i--) {
             if (!game.w.on[i]) continue;
-            balls.draw(c, i, sx(game.w.x[i]), sy(game.w.y[i]), text);
+            balls.draw(c, i, sx(game.w.x[i]), sy(game.w.y[i]), text, 255);
         }
         if (game.ballInHand && game.current == 0 && phase == IDLE) {
             float pulse = (float) (0.5 + 0.5 * Math.sin(System.nanoTime() / 2.5e8));
@@ -697,79 +817,40 @@ public class GameView extends View {
         float r = vh * 0.27f, cx = vw / 2f, cy = vh * 0.46f;
         float dx = x - cx, dy = y - cy;
         boolean inBall = dx * dx + dy * dy < (r * 1.15f) * (r * 1.15f);
-        if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE) {
-            if (inBall || touchMode == T_SPIN) {
-                touchMode = T_SPIN;
-                double nx = dx / (r * 0.8), ny = dy / (r * 0.8);
-                double d = Math.sqrt(nx * nx + ny * ny);
-                if (d > 1) { nx /= d; ny /= d; }
-                spinX = nx;
-                spinY = -ny;
-            }
-        } else if (act == MotionEvent.ACTION_UP) {
-            if (touchMode != T_SPIN) {
-                if (spinResetBtn.contains(x, y)) { spinX = spinY = 0; }
-                else if (spinOkBtn.contains(x, y) || !inBall) spinOpen = false;
-            }
-            touchMode = T_NONE;
-        } else if (act == MotionEvent.ACTION_CANCEL) {
-            touchMode = T_NONE;
+        if (touchMode == T_SPIN_OPENING) {
+            // The finger that opened the picker: ignore it until it lifts.
+            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) touchMode = T_NONE;
+            return true;
+        }
+        switch (act) {
+            case MotionEvent.ACTION_DOWN:
+                touchMode = inBall ? T_SPIN : T_SPIN_TAP;
+                if (inBall) setSpinFrom(dx, dy, r);
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (touchMode == T_SPIN) setSpinFrom(dx, dy, r);
+                break;
+            case MotionEvent.ACTION_UP:
+                if (touchMode == T_SPIN_TAP) {
+                    if (spinResetBtn.contains(x, y)) { spinX = spinY = 0; }
+                    else if (spinOkBtn.contains(x, y) || !inBall) spinOpen = false;
+                }
+                touchMode = T_NONE;
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                touchMode = T_NONE;
+                break;
         }
         return true;
     }
 
-    private void drawBanner(Canvas c) {
-        String msg = game.message;
-        if (!msg.equals(shownMessage)) {
-            shownMessage = msg;
-            messageAt = System.nanoTime();
-        }
-        String hint = null;
-        if (phase == IDLE && game.current == 0 && game.winner < 0) {
-            if (game.ballInHand) hint = game.kitchen ? "自由球：在开球线左侧拖动母球摆放" : "自由球：拖动母球摆放到任意位置";
-            else if (game.targetIsEight(0)) hint = "打 8 号球：点袋口可以指定袋口（黄圈）";
-        }
-        double age = (System.nanoTime() - messageAt) / 1e9;
-        String show = null;
-        int alpha = 0;
-        if (!msg.isEmpty() && age < 3.5 && phase != OVER) {
-            show = msg;
-            alpha = age > 3 ? (int) (255 * (3.5 - age) / 0.5) : 255;
-        } else if (hint != null) {
-            show = hint;
-            alpha = 220;
-        }
-        if (show == null) return;
-        text.setTextSize(vh * 0.042f);
-        float tw = text.measureText(show);
-        float cx = (sx(0) + sx(W)) / 2, cy = sy(0) + vh * 0.07f;
-        RectF r = new RectF(cx - tw / 2 - 16 * dp, cy - vh * 0.04f, cx + tw / 2 + 16 * dp, cy + vh * 0.035f);
-        fill.setColor(0xCC000000);
-        fill.setAlpha(alpha * 0xCC / 255);
-        c.drawRoundRect(r, r.height() / 2, r.height() / 2, fill);
-        text.setColor(Color.WHITE);
-        text.setAlpha(alpha);
-        c.drawText(show, cx, cy + text.getTextSize() * 0.3f, text);
-        text.setAlpha(255);
+    private void setSpinFrom(float dx, float dy, float r) {
+        double nx = dx / (r * 0.8), ny = dy / (r * 0.8);
+        double d = Math.sqrt(nx * nx + ny * ny);
+        if (d > 1) { nx /= d; ny /= d; }
+        spinX = nx;
+        spinY = -ny;
     }
-
-    private void drawOver(Canvas c) {
-        fill.setColor(0xAA000000);
-        c.drawRect(0, 0, vw, vh, fill);
-        text.setColor(game.winner == 0 ? 0xFF6FE39B : 0xFFFF8A80);
-        text.setTextSize(vh * 0.12f);
-        c.drawText(game.winner == 0 ? "你赢了！" : "AI 获胜", vw / 2f, vh * 0.38f, text);
-        text.setColor(Color.WHITE);
-        text.setTextSize(vh * 0.045f);
-        c.drawText(game.message, vw / 2f, vh * 0.5f, text);
-        float bw = vw * 0.2f, bh = vh * 0.12f, gap = vw * 0.02f, y = vh * 0.62f;
-        againBtn.set(vw / 2f - bw - gap, y, vw / 2f - gap, y + bh);
-        overMenuBtn.set(vw / 2f + gap, y, vw / 2f + gap + bw, y + bh);
-        button(c, againBtn, "再来一局", 0xFF2E7D4F, 0xFF6FE39B);
-        button(c, overMenuBtn, "返回菜单", 0xFF2A2F3A, 0xFF444B5A);
-    }
-
-    // ---------------------------------------------------------------- input
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
@@ -825,7 +906,7 @@ public class GameView extends View {
             float ddx = x - spinCx, ddy = y - spinCy;
             if (ddx * ddx + ddy * ddy < (spinR * 1.3f) * (spinR * 1.3f)) {
                 spinOpen = true;
-                touchMode = T_NONE;
+                touchMode = T_SPIN_OPENING;
                 return true;
             }
         }

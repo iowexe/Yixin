@@ -112,12 +112,13 @@ final class BallRenderer {
         a[8] = a[0] * a[4] - a[3] * a[1];
     }
 
-    void draw(Canvas c, int id, float cx, float cy, Paint text) {
+    void draw(Canvas c, int id, float cx, float cy, Paint text, int alpha) {
         if (bmp[id] == null) return;
         if (dirty[id]) {
             render(id);
             dirty[id] = false;
         }
+        bmpPaint.setAlpha(alpha);
         c.drawBitmap(bmp[id], cx - size / 2f, cy - size / 2f, bmpPaint);
         if (id == 0 || radius < 6) return;
 
@@ -128,9 +129,11 @@ final class BallRenderer {
         if (pz > -0.3) return;
         float k = (float) (0.45 + 0.55 * -pz);
         text.setColor(0xFF111111);
+        text.setAlpha(alpha);
         text.setTextSize(radius * 0.62f * k);
         float nx = cx + (float) (px * radius), ny = cy + (float) (py * radius);
         c.drawText(String.valueOf(id), nx, ny + text.getTextSize() * 0.36f, text);
+        text.setAlpha(255);
     }
 
     private void render(int id) {

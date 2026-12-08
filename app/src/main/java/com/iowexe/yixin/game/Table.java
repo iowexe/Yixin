@@ -11,11 +11,11 @@ public final class Table {
 
     /** Pocket centres: top-left, top-middle, top-right, bottom-left, bottom-middle, bottom-right. */
     public static final double[][] POCKETS = {
-            {0, 0}, {W / 2, -16}, {W, 0},
-            {0, H}, {W / 2, H + 16}, {W, H}
+            {0, 0}, {W / 2, -30}, {W, 0},
+            {0, H}, {W / 2, H + 30}, {W, H}
     };
     /** Capture radius of each pocket: a ball whose centre comes this close drops. */
-    public static final double[] POCKET_R = {90, 77, 90, 90, 77, 90};
+    public static final double[] POCKET_R = {90, 80, 90, 90, 80, 90};
 
     /** Head string (break area is left of this line) and spots. */
     public static final double HEAD_X = W / 4;
