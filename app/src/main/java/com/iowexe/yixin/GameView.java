@@ -25,6 +25,7 @@ import android.view.View;
 
 import com.iowexe.yixin.game.AI;
 import com.iowexe.yixin.game.Game;
+import com.iowexe.yixin.game.Optimizer;
 import com.iowexe.yixin.game.Predictor;
 import com.iowexe.yixin.game.Table;
 import com.iowexe.yixin.game.World;
@@ -75,9 +76,10 @@ public class GameView extends View {
     private long version;
     private Bitmap tableBmp;
     private boolean cheatOpen, cheatTraj, cheatPocket, cheatAi, autoAiming;
-    private double previewPower = 0.5;
+    private double suggestPower = -1;
+    private boolean cheatAuto;
     private final RectF cheatBtn = new RectF(), cheatClose = new RectF();
-    private final RectF[] cheatRows = {new RectF(), new RectF(), new RectF(), new RectF()};
+    private final RectF[] cheatRows = {new RectF(), new RectF(), new RectF(), new RectF(), new RectF()};
     private final boolean[] prevOn = new boolean[World.N];
     private final long[] dropAt = new long[World.N];
     private final double[] dropX = new double[World.N], dropY = new double[World.N];
@@ -113,6 +115,7 @@ public class GameView extends View {
         cheatTraj = prefs.getBoolean("cheatTraj", false);
         cheatPocket = prefs.getBoolean("cheatPocket", false);
         cheatAi = prefs.getBoolean("cheatAi", false);
+        cheatAuto = prefs.getBoolean("cheatAuto", false);
         stroke.setStyle(Paint.Style.STROKE);
         dash.setStyle(Paint.Style.STROKE);
         text.setTypeface(Typeface.DEFAULT_BOLD);
@@ -151,6 +154,7 @@ public class GameView extends View {
         lastValidX = game.w.x[0];
         lastValidY = game.w.y[0];
         if (game.current == 1) startAi();
+        else if (cheatAuto) startAuto();
         invalidate();
     }
 
@@ -161,7 +165,7 @@ public class GameView extends View {
     private void shoot() {
         shotCalled = game.targetIsEight(0) ? currentCall() : -1;
         game.beginShot(aim, power, spinX, spinY);
-        previewPower = power;
+        suggestPower = -1;
         spinX = spinY = 0;
         lastNs = 0;
         power = 0;
@@ -180,9 +184,39 @@ public class GameView extends View {
             startAi();
         } else {
             phase = IDLE;
+            if (cheatAuto) startAuto();
             lastValidX = game.w.x[0];
             lastValidY = game.w.y[0];
         }
+    }
+
+    /** "Auto play" cheat: the optimizer picks the shot that pots the most balls and plays it for you. */
+    private void startAuto() {
+        phase = AI_THINK;
+        final Game snapshot = game.copy();
+        final long seed = rnd.nextLong();
+        final int myGen = gen;
+        new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            AI.Shot s = new Optimizer(new Random(seed)).best(snapshot);
+            long left = 500 - (System.currentTimeMillis() - t0);
+            if (left > 0) {
+                try { Thread.sleep(left); } catch (InterruptedException ignored) { }
+            }
+            post(() -> {
+                if (myGen != gen || phase != AI_THINK || game.current != 0) return;
+                if (!cheatAuto) { phase = IDLE; invalidate(); return; }
+                aiShot = s;
+                if (s.cx >= 0 && game.validCuePlacement(s.cx, s.cy)) {
+                    game.w.x[0] = s.cx;
+                    game.w.y[0] = s.cy;
+                }
+                aiFrom = aim;
+                aiStart = System.nanoTime();
+                phase = AI_ANIM;
+                invalidate();
+            });
+        }).start();
     }
 
     private void startAi() {
@@ -702,7 +736,7 @@ public class GameView extends View {
         float pw = vw * 0.32f;
         float lx = vw * 0.5f - pw - vw * 0.06f, rx = vw * 0.5f + vw * 0.06f;
         cheatBtn.set(vw * 0.5f - vw * 0.05f, hud * 0.18f, vw * 0.5f + vw * 0.05f, hud * 0.82f);
-        boolean anyCheat = cheatTraj || cheatPocket || cheatAi;
+        boolean anyCheat = cheatTraj || cheatPocket || cheatAi || cheatAuto;
         button(c, cheatBtn, "作弊", anyCheat ? 0xFF6A3A12 : 0xFF2A2F3A, anyCheat ? 0xFFFFB74D : 0xFF444B5A);
         playerPanel(c, 0, lx, pw, "你");
         playerPanel(c, 1, rx, pw, "AI · " + AI.LEVEL_NAMES[level - 1]);
@@ -779,13 +813,15 @@ public class GameView extends View {
         c.drawRoundRect(powerBar, rad, rad, stroke);
         stroke.setAlpha(255);
         if (cheatTraj && myTurn) {
-            float ty = powerBar.top + powerBar.height() * (float) previewPower;
+            double shownPw = suggestPower > 0 ? suggestPower : 1.0;
+            float ty = powerBar.top + powerBar.height() * (float) shownPw;
             stroke.setColor(0xFFFFD54F);
             stroke.setStrokeWidth(3 * dp);
             c.drawLine(powerBar.left - 6 * dp, ty, powerBar.right + 6 * dp, ty, stroke);
             text.setColor(0xFFFFD54F);
             text.setTextSize(Math.min(powerBar.width() * 0.38f, 13 * dp));
-            c.drawText(Math.round(previewPower * 100) + "%", powerBar.centerX(), ty - 6 * dp, text);
+            c.drawText((suggestPower > 0 ? "建议 " : "预测 ") + Math.round(shownPw * 100) + "%",
+                    powerBar.centerX(), ty - 6 * dp, text);
         }
         text.setColor(Color.WHITE);
         text.setAlpha(alpha);
@@ -956,13 +992,13 @@ public class GameView extends View {
     private void drawPrediction(Canvas c) {
         boolean ai = phase == AI_ANIM;
         if (!cheatTraj && !cheatPocket) return;
-        if (ai && !cheatAi) return;
+        if (ai && game.current == 1 && !cheatAi) return;
         double pw, sxv, syv;
         if (ai) {
             if (aiShot == null) return;
             pw = aiShot.power; sxv = aiShot.spinX; syv = aiShot.spinY;
         } else {
-            pw = touchMode == T_POWER && power > 0.03 ? power : previewPower;
+            pw = touchMode == T_POWER && power > 0.03 ? power : (suggestPower > 0 ? suggestPower : 1.0);
             sxv = spinX; syv = spinY;
         }
         pred.update(game.w, version, aim, pw, sxv, syv);
@@ -1031,19 +1067,19 @@ public class GameView extends View {
         fill.setShader(null);
         fill.setColor(0xB0000000);
         c.drawRect(0, 0, vw, vh, fill);
-        float pw = vw * 0.46f, rh = vh * 0.12f, gap = vh * 0.025f;
-        float top = vh * 0.12f, left = vw / 2f - pw / 2;
-        RectF panel = new RectF(left - 20 * dp, top - 10 * dp, left + pw + 20 * dp, top + vh * 0.8f);
+        float pw = vw * 0.46f, rh = vh * 0.1f, gap = vh * 0.018f;
+        float top = vh * 0.06f, left = vw / 2f - pw / 2;
+        RectF panel = new RectF(left - 20 * dp, top - 10 * dp, left + pw + 20 * dp, top + vh * 0.9f);
         fill.setColor(0xFF1E222A);
         c.drawRoundRect(panel, 16 * dp, 16 * dp, fill);
         text.setColor(0xFFFFB74D);
         text.setTextSize(vh * 0.055f);
         c.drawText("作弊菜单", vw / 2f, top + vh * 0.06f, text);
 
-        String[] labels = {"全体球预测线", "进袋提示", "显示 AI 的预测线"};
-        boolean[] on = {cheatTraj, cheatPocket, cheatAi};
-        float y = top + vh * 0.1f;
-        for (int i = 0; i < 3; i++) {
+        String[] labels = {"全体球预测线", "进袋提示", "显示 AI 的预测线", "自动打（每杆最多进球）"};
+        boolean[] on = {cheatTraj, cheatPocket, cheatAi, cheatAuto};
+        float y = top + vh * 0.09f;
+        for (int i = 0; i < 4; i++) {
             RectF r = cheatRows[i];
             r.set(left, y, left + pw, y + rh);
             fill.setColor(0xFF2A2F3A);
@@ -1062,9 +1098,9 @@ public class GameView extends View {
             y += rh + gap;
         }
         boolean myTurn = phase == IDLE && game.current == 0 && game.winner < 0;
-        RectF ab = cheatRows[3];
+        RectF ab = cheatRows[4];
         ab.set(left, y, left + pw, y + rh);
-        button(c, ab, autoAiming ? "计算中…" : "自动瞄准（最佳一杆）",
+        button(c, ab, autoAiming ? "计算中…" : "自动瞄准（最多进球，自己出杆）",
                 myTurn ? 0xFF6A3A12 : 0xFF2A2F3A, myTurn ? 0xFFFFB74D : 0xFF3A3F4A);
         y += rh + gap;
         cheatClose.set(vw / 2f - vw * 0.08f, y, vw / 2f + vw * 0.08f, y + rh * 0.9f);
@@ -1077,10 +1113,17 @@ public class GameView extends View {
         if (cheatRows[0].contains(x, y)) cheatTraj = !cheatTraj;
         else if (cheatRows[1].contains(x, y)) cheatPocket = !cheatPocket;
         else if (cheatRows[2].contains(x, y)) cheatAi = !cheatAi;
-        else if (cheatRows[3].contains(x, y)) { autoAim(); return true; }
+        else if (cheatRows[3].contains(x, y)) {
+            cheatAuto = !cheatAuto;
+            if (cheatAuto && phase == IDLE && game.current == 0 && game.winner < 0) {
+                cheatOpen = false;
+                startAuto();
+            }
+        }
+        else if (cheatRows[4].contains(x, y)) { autoAim(); return true; }
         else if (cheatClose.contains(x, y)) cheatOpen = false;
         prefs.edit().putBoolean("cheatTraj", cheatTraj).putBoolean("cheatPocket", cheatPocket)
-                .putBoolean("cheatAi", cheatAi).apply();
+                .putBoolean("cheatAi", cheatAi).putBoolean("cheatAuto", cheatAuto).apply();
         return true;
     }
 
@@ -1092,7 +1135,7 @@ public class GameView extends View {
         final long seed = rnd.nextLong();
         final int myGen = gen;
         new Thread(() -> {
-            AI.Shot s = new AI(5, new Random(seed)).think(snapshot);
+            AI.Shot s = new Optimizer(new Random(seed)).best(snapshot);
             post(() -> {
                 autoAiming = false;
                 if (myGen != gen || phase != IDLE || game.current != 0) { invalidate(); return; }
@@ -1101,7 +1144,7 @@ public class GameView extends View {
                     game.w.y[0] = s.cy;
                 }
                 aim = s.angle;
-                previewPower = s.power;
+                suggestPower = s.power;
                 spinX = s.spinX;
                 spinY = s.spinY;
                 if (s.called >= 0) {
@@ -1222,11 +1265,11 @@ public class GameView extends View {
             }
             case MotionEvent.ACTION_MOVE:
                 if (touchMode == T_POWER) {
-                    if (cheatTraj) previewPower = Math.max(0.03, Math.min(1, (y - downY) / powerBar.height()));
                     power = Math.max(0, Math.min(1, (y - downY) / powerBar.height()));
                 } else if (touchMode == T_FINE) {
                     float d = y - lastY;
                     aim += d * 0.0006 / dp;
+                    suggestPower = -1;
                     fineOffset += d;
                     lastY = y;
                 } else if (touchMode == T_AIM) {
@@ -1271,6 +1314,7 @@ public class GameView extends View {
     }
 
     private void aimAt(double mx, double my) {
+        suggestPower = -1;
         double dx = mx - game.w.x[0], dy = my - game.w.y[0];
         if (dx * dx + dy * dy > 1) aim = Math.atan2(dy, dx);
     }

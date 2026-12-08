@@ -141,7 +141,7 @@ public final class AI {
         return -200 - 0.6 * bestHeuristic(c, 1 - me, c.w.x[0], c.w.y[0]);
     }
 
-    private double bestHeuristic(Game g, int p, double cx, double cy) {
+    double bestHeuristic(Game g, int p, double cx, double cy) {
         double best = 0;
         for (Cand c : directShots(g, p, cx, cy)) best = Math.max(best, c.score);
         return best;
@@ -217,7 +217,7 @@ public final class AI {
     }
 
     /** Cue-ball placements worth trying when the AI has ball in hand. */
-    private List<double[]> placements(Game g, int me) {
+    List<double[]> placements(Game g, int me) {
         List<double[]> out = new ArrayList<>();
         World w = g.w;
         if (g.validCuePlacement(w.x[0], w.y[0])) out.add(new double[]{w.x[0], w.y[0]});
