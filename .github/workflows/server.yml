@@ -33,6 +33,15 @@ jobs:
             echo "$v=$val" >> "$GITHUB_ENV"
           done
 
+      - name: Check Cloudflare credentials
+        run: |
+          echo "token length: ${#CLOUDFLARE_API_TOKEN}, account id length: ${#CLOUDFLARE_ACCOUNT_ID}"
+          printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | grep -Eq '^[0-9a-f]{32}$' && echo "account id format ok" || echo "account id is NOT 32 hex characters"
+          curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print('token verify:', d.get('success'), d.get('result',{}).get('status') if d.get('result') else '', [e.get('message') for e in d.get('errors',[])])"
+          curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/subdomain" \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print('subdomain:', d.get('success'), d.get('result'), [e.get('message') for e in d.get('errors',[])])"
+
       - name: Test server logic
         working-directory: worker
         run: node test/run.mjs
