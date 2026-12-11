@@ -25,6 +25,10 @@ public interface Backend {
     long serverNow();
 
     Object get(String path) throws IOException;
+    /** GET with extra query parameters, e.g. orderBy="r"&limitToLast=100 (already URL-encoded). */
+    Object query(String path, String params) throws IOException;
+    /** A fresh ID token for calling our own server. */
+    String idToken() throws IOException;
     Tagged getTagged(String path) throws IOException;
     /** Writes only if the value still has this etag. Returns false if someone changed it first. */
     boolean putIf(String path, Object value, String etag) throws IOException;

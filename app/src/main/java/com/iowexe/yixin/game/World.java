@@ -39,6 +39,8 @@ public final class World {
     public final int[] pocketOrder = new int[N];
     public final int[] pocketWhere = new int[N];
     public int pocketCount;
+    /** Balls that touched a cushion this shot, and which pocketed balls had (bank shots). */
+    public final boolean[] railed = new boolean[N], banked = new boolean[N];
 
     public World copy() {
         World c = new World();
@@ -64,6 +66,8 @@ public final class World {
         firstHit = -1;
         railAfterContact = false;
         pocketCount = 0;
+        java.util.Arrays.fill(railed, false);
+        java.util.Arrays.fill(banked, false);
     }
 
     public boolean moving() {
@@ -141,6 +145,7 @@ public final class World {
                     vx[i] = 0;
                     vy[i] = 0;
                     if (i == 0) { wx = wy = 0; english = 0; }
+                    banked[i] = railed[i];
                     pocketOrder[pocketCount] = i;
                     pocketWhere[pocketCount] = p;
                     pocketCount++;
@@ -234,6 +239,7 @@ public final class World {
             }
         }
         if (firstHit >= 0) railAfterContact = true;
+        if (i != 0 && firstHit >= 0) railed[i] = true;
     }
 
     private void rollFriction(int i, double h) {

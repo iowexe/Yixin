@@ -1,6 +1,7 @@
 package com.iowexe.yixin.net;
 
 import java.io.Closeable;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Random;
@@ -9,147 +10,74 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Random matchmaking and the game channel between two players.
+ * Matchmaking through our server, then the game channel between two players.
  *
- * Lobby: a single slot, lobby/waiting = {uid, room, t}. A player who finds it empty (or stale)
- * creates a room and takes the slot; the next player clears the slot and joins that room. Both
- * steps are compare-and-set on the slot's ETag, so two players can never grab the same opponent.
- *
- * Room: rooms/{id} = {host, guest, seed, breaker, moves/mN, states/sN, aim, left/{uid}}.
- * Player 0 is the host, 1 the guest. Each shot is sent as a move, and after it settles the shooter
- * sends the resulting table state, which the other side adopts so the two can never drift apart.
+ * The server pairs players (by score for ranked games) and creates rooms/{id} with seats p0 and
+ * p1. Each shot is sent as a move; when it settles the shooter sends the resulting table and the
+ * shot's statistics, which the other phone checks against its own simulation and then adopts.
+ * At the end both phones send the result to the server, which only scores it if they agree.
  */
 public final class OnlineSession {
     public interface Listener {
         void onStatus(String text);
-        void onMatched(int me, long seed, int breaker, String opponentName);
+        void onMatched(int me, long seed, int breaker, String opponentName, String opponentUid, String mode, int oppScore);
         void onMove(int n, Map<String, Object> move);
         void onState(int n, Map<String, Object> state);
         void onAim(double angle, double cx, double cy);
+        void onChat(int seat, String text);
         void onOpponentLeft();
+        void onResult(Map<String, Object> result);
         void onError(String text);
     }
 
-    private static final long STALE_MS = 20_000;
-
+    private final Account acc;
     private final Backend b;
     private final Listener l;
     private final ExecutorService net = Executors.newSingleThreadExecutor();
     private final Random rnd = new Random();
     private volatile boolean searching, closed;
-    private volatile String room;
+    private volatile String room, mode = "casual";
     private volatile int me = -1;
     private volatile boolean matched;
     private Closeable stream;
-    private final Set<String> seen = java.util.Collections.synchronizedSet(new HashSet<>());
-    private String myName = "玩家";
+    private final Set<String> seen = Collections.synchronizedSet(new HashSet<>());
+    private Thread heart;
 
-    public OnlineSession(Backend backend, Listener listener) {
-        this.b = backend;
+    public OnlineSession(Account account, Listener listener) {
+        this.acc = account;
+        this.b = account.backend();
         this.l = listener;
     }
 
-    public static String nameFor(String uid) {
-        if (uid == null || uid.length() < 4) return "玩家";
-        return "玩家" + uid.substring(uid.length() - 4).toUpperCase();
-    }
-
-    public String myName() { return myName; }
+    public String room() { return room; }
+    public String mode() { return mode; }
 
     // ------------------------------------------------------------------ matchmaking
 
-    public void search() {
+    public void search(String mode) {
+        this.mode = mode;
         searching = true;
         net.execute(() -> {
             try {
-                if (b.uid() == null) {
-                    l.onStatus("正在连接服务器…");
-                    b.signIn();
+                l.onStatus("正在连接服务器…");
+                acc.ensureSignedIn();
+                if (acc.me == null) acc.loadMe();
+                long start = System.currentTimeMillis();
+                while (searching && !closed) {
+                    Map<String, Object> r = acc.call("/queue", Json.map("mode", mode));
+                    if ("matched".equals(Json.str(r.get("status")))) {
+                        startRoom(Json.str(r.get("room")));
+                        return;
+                    }
+                    long s = (System.currentTimeMillis() - start) / 1000;
+                    l.onStatus("正在寻找对手… " + s + " 秒");
+                    for (int i = 0; i < 8 && searching && !closed; i++) Thread.sleep(250);
                 }
-                myName = nameFor(b.uid());
-                l.onStatus("正在寻找对手…");
-                matchLoop();
+                if (!matched) acc.call("/cancel", Json.map("mode", mode));
             } catch (Exception e) {
                 if (!closed) l.onError("连接失败：" + e.getMessage());
             }
         });
-    }
-
-    private void matchLoop() throws Exception {
-        while (searching && !closed) {
-            Backend.Tagged t = b.getTagged("lobby/waiting");
-            Map<String, Object> w = Json.obj(t.value);
-            long now = b.serverNow();
-            boolean empty = w == null || b.uid().equals(Json.str(w.get("uid")))
-                    || now - (long) Json.num(w.get("t"), 0) > STALE_MS;
-            if (empty) {
-                String id = newRoomId();
-                long seed = rnd.nextInt(Integer.MAX_VALUE);
-                int breaker = rnd.nextInt(2);
-                b.put("rooms/" + id, Json.map("host", Json.map("uid", b.uid(), "name", myName),
-                        "seed", (double) seed, "breaker", (double) breaker, "created", Backend.SERVER_TIME));
-                if (b.putIf("lobby/waiting", Json.map("uid", b.uid(), "room", id, "t", Backend.SERVER_TIME), t.etag)) {
-                    hostWait(id);
-                    return;
-                }
-                b.delete("rooms/" + id);
-            } else {
-                String id = Json.str(w.get("room"));
-                if (id == null) continue;
-                if (b.putIf("lobby/waiting", null, t.etag)) {
-                    Map<String, Object> r = Json.obj(b.get("rooms/" + id));
-                    if (r == null || r.get("host") == null) continue;
-                    b.put("rooms/" + id + "/guest", Json.map("uid", b.uid(), "name", myName));
-                    Map<String, Object> host = Json.obj(r.get("host"));
-                    String opp = host != null && Json.str(host.get("name")) != null ? Json.str(host.get("name")) : "对手";
-                    startRoom(id, 1, (long) Json.num(r.get("seed"), 1), (int) Json.num(r.get("breaker"), 0), opp);
-                    return;
-                }
-            }
-            Thread.sleep(200 + rnd.nextInt(300));
-        }
-    }
-
-    /** We hold the lobby slot: keep it fresh until a guest shows up. */
-    private void hostWait(String id) throws Exception {
-        long lostSince = 0;
-        while (searching && !closed) {
-            Map<String, Object> r = Json.obj(b.get("rooms/" + id));
-            Map<String, Object> guest = r == null ? null : Json.obj(r.get("guest"));
-            if (guest != null) {
-                String opp = Json.str(guest.get("name"));
-                startRoom(id, 0, (long) Json.num(r.get("seed"), 1), (int) Json.num(r.get("breaker"), 0),
-                        opp != null ? opp : "对手");
-                return;
-            }
-            Backend.Tagged t = b.getTagged("lobby/waiting");
-            Map<String, Object> w = Json.obj(t.value);
-            if (w != null && b.uid().equals(Json.str(w.get("uid"))) && id.equals(Json.str(w.get("room")))) {
-                b.putIf("lobby/waiting", Json.map("uid", b.uid(), "room", id, "t", Backend.SERVER_TIME), t.etag);
-                lostSince = 0;
-            } else {
-                // Someone took our slot: they should join any moment. If not, start over.
-                if (lostSince == 0) lostSince = System.currentTimeMillis();
-                else if (System.currentTimeMillis() - lostSince > 10_000) {
-                    b.delete("rooms/" + id);
-                    matchLoop();
-                    return;
-                }
-            }
-            for (int i = 0; i < 10 && searching && !closed; i++) Thread.sleep(300);
-        }
-        // Cancelled: give the slot back if it is still ours.
-        Backend.Tagged t = b.getTagged("lobby/waiting");
-        Map<String, Object> w = Json.obj(t.value);
-        if (w != null && b.uid().equals(Json.str(w.get("uid")))) b.putIf("lobby/waiting", null, t.etag);
-        b.delete("rooms/" + id);
-    }
-
-    private String newRoomId() {
-        String chars = "abcdefghijkmnpqrstuvwxyz23456789";
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < 10; i++) sb.append(chars.charAt(rnd.nextInt(chars.length())));
-        return sb.toString();
     }
 
     public void cancelSearch() {
@@ -158,16 +86,40 @@ public final class OnlineSession {
 
     // ------------------------------------------------------------------ room
 
-    private void startRoom(String id, int me, long seed, int breaker, String opponent) {
+    private void startRoom(String id) throws Exception {
+        Map<String, Object> r = Json.obj(b.get("rooms/" + id));
+        if (r == null) throw new Exception("房间不存在");
+        Map<String, Object> p0 = Json.obj(r.get("p0")), p1 = Json.obj(r.get("p1"));
+        int seat = p0 != null && b.uid().equals(Json.str(p0.get("uid"))) ? 0 : 1;
+        Map<String, Object> opp = seat == 0 ? p1 : p0;
         searching = false;
-        this.room = id;
-        this.me = me;
+        room = id;
+        me = seat;
         matched = true;
-        l.onMatched(me, seed, breaker, opponent);
+        String oppName = opp != null && Json.str(opp.get("name")) != null ? Json.str(opp.get("name")) : "对手";
+        String oppUid = opp != null ? Json.str(opp.get("uid")) : null;
+        int oppScore = opp != null ? (int) Json.num(opp.get("r"), 0) : 0;
+        l.onMatched(seat, (long) Json.num(r.get("seed"), 1), (int) Json.num(r.get("breaker"), 0), oppName, oppUid,
+                Json.str(r.get("mode")) != null ? Json.str(r.get("mode")) : mode, oppScore);
         stream = b.listen("rooms/" + id, new Backend.Listener() {
             @Override public void onEvent(String path, Object data) { dispatch(path, data); }
             @Override public void onError(Exception e) { /* reconnects by itself */ }
         });
+        heart = new Thread(() -> {
+            while (!closed) {
+                touch();
+                try { Thread.sleep(15_000); } catch (InterruptedException e) { return; }
+            }
+        }, "room-heartbeat");
+        heart.setDaemon(true);
+        heart.start();
+    }
+
+    /** Tells the server we are still here. */
+    private void touch() {
+        final String id = room;
+        if (id == null || closed) return;
+        try { b.put("rooms/" + id + "/last/p" + me, Backend.SERVER_TIME); } catch (Exception ignored) { }
     }
 
     private synchronized void dispatch(String path, Object data) {
@@ -180,7 +132,7 @@ public final class OnlineSession {
             return;
         }
         String top = parts[0];
-        if (parts.length == 1 && (top.equals("moves") || top.equals("states") || top.equals("left"))) {
+        if (parts.length == 1 && (top.equals("moves") || top.equals("states") || top.equals("left") || top.equals("chat"))) {
             Map<String, Object> m = Json.obj(data);
             if (m == null) return;
             for (Map.Entry<String, Object> e : m.entrySet()) dispatch("/" + top + "/" + e.getKey(), e.getValue());
@@ -205,6 +157,13 @@ public final class OnlineSession {
                 l.onAim(Json.num(m.get("a"), 0), Json.num(m.get("x"), -1), Json.num(m.get("y"), -1));
                 break;
             }
+            case "chat": {
+                Map<String, Object> m = Json.obj(data);
+                if (m == null || parts.length < 2 || !seen.add("c" + parts[1])) return;
+                String text = Json.str(m.get("text"));
+                if (text != null) l.onChat((int) Json.num(m.get("by"), 0), text);
+                break;
+            }
             case "left": {
                 if (parts.length > 1 && !parts[1].equals(b.uid()) && Json.bool(data) && seen.add("left")) l.onOpponentLeft();
                 break;
@@ -223,7 +182,7 @@ public final class OnlineSession {
         move.put("by", (double) me);
         final String id = room;
         seen.add("m" + n);
-        net.execute(() -> retry(() -> b.put("rooms/" + id + "/moves/m" + n, move)));
+        net.execute(() -> { retry(() -> b.put("rooms/" + id + "/moves/m" + n, move)); touch(); });
     }
 
     public void sendState(int n, Map<String, Object> state) {
@@ -231,7 +190,23 @@ public final class OnlineSession {
         state.put("by", (double) me);
         final String id = room;
         seen.add("s" + n);
-        net.execute(() -> retry(() -> b.put("rooms/" + id + "/states/s" + n, state)));
+        net.execute(() -> { retry(() -> b.put("rooms/" + id + "/states/s" + n, state)); touch(); });
+    }
+
+    public void sendChat(String text) {
+        if (closed || room == null) return;
+        final String id = room;
+        String key = "c" + System.currentTimeMillis() + rnd.nextInt(1000);
+        seen.add("c" + key);
+        net.execute(() -> {
+            try {
+                b.put("rooms/" + id + "/chat/" + key, Json.map("by", (double) me, "text", text, "t", Backend.SERVER_TIME));
+            } catch (FirebaseBackend.HttpError e) {
+                l.onError(e.code == 401 ? "你目前被禁言，无法发送聊天" : "聊天发送失败");
+            } catch (Exception e) {
+                l.onError("聊天发送失败");
+            }
+        });
     }
 
     private volatile long lastAim;
@@ -252,7 +227,26 @@ public final class OnlineSession {
         });
     }
 
-    /** Leaves the room (counts as a forfeit if the game is still on) and stops everything. */
+    /** Sends our account of the result; the server scores it once both sides agree. */
+    public void reportResult(Map<String, Object> report) {
+        final String id = room;
+        if (id == null) return;
+        net.execute(() -> {
+            for (int i = 0; i < 12; i++) {
+                try {
+                    Map<String, Object> r = acc.call("/result", Json.map("room", id, "report", report));
+                    String st = Json.str(r.get("status"));
+                    if ("done".equals(st) || "void".equals(st)) {
+                        l.onResult(r);
+                        return;
+                    }
+                } catch (Exception ignored) { }
+                try { Thread.sleep(4000); } catch (InterruptedException e) { return; }
+            }
+        });
+    }
+
+    /** Leaves the room (a forfeit if the game is still on). Queued work such as the result report still runs. */
     public void close(boolean forfeit) {
         closed = true;
         searching = false;
@@ -260,6 +254,7 @@ public final class OnlineSession {
         if (stream != null) {
             try { stream.close(); } catch (Exception ignored) { }
         }
+        if (heart != null) heart.interrupt();
         if (id != null && forfeit) {
             net.execute(() -> {
                 try { b.put("rooms/" + id + "/left/" + b.uid(), true); } catch (Exception ignored) { }

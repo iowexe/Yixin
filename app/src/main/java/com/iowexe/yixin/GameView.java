@@ -29,6 +29,7 @@ import com.iowexe.yixin.game.Optimizer;
 import com.iowexe.yixin.game.Predictor;
 import com.iowexe.yixin.game.Table;
 import com.iowexe.yixin.game.World;
+import com.iowexe.yixin.net.Account;
 import com.iowexe.yixin.net.FirebaseBackend;
 import com.iowexe.yixin.net.GameSync;
 import com.iowexe.yixin.net.Json;
@@ -142,6 +143,7 @@ public class GameView extends View {
         text.setTextAlign(Paint.Align.CENTER);
         for (int i = 0; i < 5; i++) levelBtns[i] = new RectF();
         setKeepScreenOn(true);
+        startAccount();
     }
 
     /** Back button: from a game go to the menu. Returns false when the app should close. */
@@ -167,6 +169,7 @@ public class GameView extends View {
 
     private void newGame() {
         endOnline(false);
+        mode = "ai";
         startGame(breaker, rnd, new String[]{"你", "AI"});
         if (game.current == 1) startAi();
         else if (cheatAuto) startAuto();
@@ -199,10 +202,121 @@ public class GameView extends View {
         return game != null && phase != OVER;
     }
 
+    // ---------------------------------------------------------------- account
+
+    private Account account;
+    private final java.util.concurrent.ExecutorService bg = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private int myWorldRank = -1;
+
+    private Account account() {
+        if (account == null && NetConfig.configured()) {
+            account = new Account(new FirebaseBackend(NetConfig.API_KEY, NetConfig.DATABASE_URL,
+                    new FirebaseBackend.Store() {
+                        @Override public String load() { return prefs.getString("fbRefresh", null); }
+                        @Override public void save(String t) { prefs.edit().putString("fbRefresh", t).apply(); }
+                    }));
+        }
+        return account;
+    }
+
+    private Account.Profile me() {
+        Account a = account();
+        return a == null ? null : a.me;
+    }
+
+    /** On start: ask for a name the first time, then load the profile and keep presence fresh. */
+    private void startAccount() {
+        if (prefs.getString("name", "").isEmpty()) {
+            post(() -> askName(false));
+        } else {
+            refreshMe();
+        }
+        bg.execute(() -> {
+            while (true) {
+                try {
+                    Account a = account();
+                    if (a != null && a.me != null) a.heartbeat();
+                } catch (Exception ignored) { }
+                try { Thread.sleep(60_000); } catch (InterruptedException e) { return; }
+            }
+        });
+    }
+
+    private void refreshMe() {
+        final Account a = account();
+        if (a == null) return;
+        new Thread(() -> {
+            try {
+                Account.Profile p = a.loadMe();
+                String want = prefs.getString("name", "");
+                if (p == null && !want.isEmpty()) p = a.register(want);
+                if (p != null) {
+                    int wr = a.worldRank(p.r);
+                    post(() -> { myWorldRank = wr; invalidate(); });
+                }
+            } catch (Exception e) {
+                post(() -> { accountError = e.getMessage(); invalidate(); });
+            }
+        }).start();
+    }
+
+    private String accountError;
+
+    private void askName(boolean rename) {
+        final android.widget.EditText input = new android.widget.EditText(getContext());
+        input.setSingleLine(true);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(12)});
+        input.setText(prefs.getString("name", ""));
+        input.setHint("2 到 12 个字");
+        android.app.AlertDialog.Builder d = new android.app.AlertDialog.Builder(getContext())
+                .setTitle(rename ? "修改名字" : "欢迎！请输入你的名字")
+                .setView(input)
+                .setPositiveButton("确定", (dlg, w) -> {
+                    String name = input.getText().toString().trim();
+                    if (name.codePointCount(0, name.length()) < 2) {
+                        post(() -> askName(rename));
+                        return;
+                    }
+                    prefs.edit().putString("name", name).apply();
+                    final Account a = account();
+                    if (a == null) return;
+                    new Thread(() -> {
+                        try {
+                            a.register(name);
+                            post(() -> { accountError = null; invalidate(); });
+                        } catch (Exception e) {
+                            post(() -> { accountError = e.getMessage(); invalidate(); });
+                        }
+                    }).start();
+                    invalidate();
+                });
+        if (rename) d.setNegativeButton("取消", null);
+        else d.setCancelable(false);
+        d.show();
+    }
+
+    private String displayName() {
+        Account.Profile p = me();
+        if (p != null) return p.name;
+        String n = prefs.getString("name", "");
+        return n.isEmpty() ? "玩家" : n;
+    }
+
     // ---------------------------------------------------------------- online
 
-    private void startSearch() {
-        if (!NetConfig.configured()) {
+    private String mode = "ai";              // ai, ranked, casual, solo
+    private String oppUid;
+    private int oppScore;
+    private final int[][] seatStats = new int[2][4];   // pots, bank, combo, fouls per shared seat
+    private int mismatches;
+    private String resultText;
+    private final String[] chatText = new String[2];
+    private final long[] chatAt = new long[2];
+    private boolean reported;
+
+    private void startSearch(String wantMode) {
+        Account a = account();
+        if (a == null) {
             searchStatus = "在线服务器还没设置好";
             searching = true;
             online = null;
@@ -212,16 +326,11 @@ public class GameView extends View {
         endOnline(false);
         searching = true;
         searchStatus = "正在连接服务器…";
-        FirebaseBackend backend = new FirebaseBackend(NetConfig.API_KEY, NetConfig.DATABASE_URL,
-                new FirebaseBackend.Store() {
-                    @Override public String load() { return prefs.getString("fbRefresh", null); }
-                    @Override public void save(String t) { prefs.edit().putString("fbRefresh", t).apply(); }
-                });
         final OnlineSession[] holder = new OnlineSession[1];
-        holder[0] = new OnlineSession(backend, new OnlineSession.Listener() {
+        holder[0] = new OnlineSession(a, new OnlineSession.Listener() {
             @Override public void onStatus(String t) { post(() -> { if (online == holder[0]) { searchStatus = t; invalidate(); } }); }
-            @Override public void onMatched(int me, long seed, int br, String opp) {
-                post(() -> { if (online == holder[0]) onMatched(me, seed, br, opp); });
+            @Override public void onMatched(int me, long seed, int br, String opp, String uid, String md, int score) {
+                post(() -> { if (online == holder[0]) onMatched(me, seed, br, opp, uid, md, score); });
             }
             @Override public void onMove(int n, Map<String, Object> m) {
                 post(() -> { if (online == holder[0]) { pendingMoves.put(n, m); pumpRemote(); } });
@@ -229,23 +338,40 @@ public class GameView extends View {
             @Override public void onState(int n, Map<String, Object> st) {
                 post(() -> { if (online == holder[0]) { pendingStates.put(n, st); pumpRemote(); } });
             }
-            @Override public void onAim(double a, double x, double y) {
-                post(() -> { if (online == holder[0]) remoteAim(a, x, y); });
+            @Override public void onAim(double ang, double x, double y) {
+                post(() -> { if (online == holder[0]) remoteAim(ang, x, y); });
+            }
+            @Override public void onChat(int seat, String text) {
+                post(() -> { if (online == holder[0]) showChat(seat == myShared() ? 0 : 1, text); });
             }
             @Override public void onOpponentLeft() {
-                post(() -> { if (online == holder[0]) winByDefault("对手离开了对局，你获胜"); });
+                post(() -> { if (online == holder[0]) winByDefault("对手离开了对局，你获胜", "left"); });
+            }
+            @Override public void onResult(Map<String, Object> r) {
+                post(() -> showResult(r));
             }
             @Override public void onError(String t) {
                 post(() -> {
                     if (online != holder[0]) return;
                     if (searching) searchStatus = t;
-                    else game.message = t;
+                    else if (game != null) game.message = t;
                     invalidate();
                 });
             }
         });
         online = holder[0];
-        online.search();
+        final String name = prefs.getString("name", "");
+        final OnlineSession session = online;
+        new Thread(() -> {
+            try {
+                if (a.me == null && !name.isEmpty()) a.register(name);
+                if (a.me == null) a.loadMe();
+                if (a.me == null) throw new Exception("请先设定名字");
+                post(() -> { if (online == session) session.search(wantMode); });
+            } catch (Exception e) {
+                post(() -> { if (online == session) { searchStatus = "连接失败：" + e.getMessage(); invalidate(); } });
+            }
+        }).start();
         invalidate();
     }
 
@@ -268,17 +394,27 @@ public class GameView extends View {
         pendingStates.clear();
     }
 
-    private void onMatched(int me, long seed, int breakerShared, String opp) {
+    private void onMatched(int me, long seed, int breakerShared, String opp, String uid, String md, int score) {
         searching = false;
         oppName = opp;
+        oppUid = uid;
+        oppScore = score;
+        mode = md;
+        myLastSeat = me;
+        lastRoom = online != null ? online.room() : null;
         int breakerLocal = breakerShared == me ? 0 : 1;
         startGame(breakerLocal, new Random(seed), new String[]{"你", oppName});
         onlineGame = true;
         cheatOpen = false;
         moveCount = 0;
+        mismatches = 0;
+        reported = false;
+        resultText = null;
+        for (int[] s : seatStats) java.util.Arrays.fill(s, 0);
+        chatText[0] = chatText[1] = null;
         pendingMoves.clear();
         pendingStates.clear();
-        game.message = "配对成功！对手：" + oppName + "，" + game.message;
+        game.message = ("ranked".equals(mode) ? "排名战" : "休闲池") + "配对成功！对手：" + oppName + "，" + game.message;
         phase = game.current == 0 ? IDLE : REMOTE;
         turnStart = System.nanoTime();
         invalidate();
@@ -313,7 +449,13 @@ public class GameView extends View {
                 phase = AI_ANIM;
             }
         } else if (phase == SYNC && pendingStates.containsKey(moveCount)) {
-            GameSync.apply(game, pendingStates.remove(moveCount), myShared());
+            Map<String, Object> st = pendingStates.remove(moveCount);
+            // Anti-cheat: our own simulation of their shot must give the same table.
+            if (!GameSync.sameTable(GameSync.state(game, myShared()), st)) mismatches++;
+            GameSync.apply(game, st, myShared());
+            int[] shot = GameSync.readStats(st);
+            int opp = 1 - myShared();
+            for (int k = 0; k < 4; k++) seatStats[opp][k] += shot[k];
             for (int i = 0; i < World.N; i++) prevOn[i] = game.w.on[i];
             moveCount++;
             nextOnlineTurn();
@@ -327,6 +469,7 @@ public class GameView extends View {
         remoteShot = false;
         if (game.winner >= 0) {
             phase = OVER;
+            sendReport("normal");
             endOnline(false);
             return;
         }
@@ -336,6 +479,44 @@ public class GameView extends View {
         lastValidY = game.w.y[0];
         pumpRemote();
     }
+
+    /** Our account of the finished game for the server. Both phones must send the same one. */
+    private void sendReport(String reason) {
+        if (online == null || reported) return;
+        reported = true;
+        int me = myShared();
+        int winnerSeat = game.winner == 0 ? me : 1 - me;
+        java.util.List<Object> stats = new java.util.ArrayList<>();
+        for (int seat = 0; seat < 2; seat++) {
+            stats.add(Json.map("pots", (double) seatStats[seat][0], "bank", (double) seatStats[seat][1],
+                    "combo", (double) seatStats[seat][2], "fouls", (double) seatStats[seat][3],
+                    "left", (double) GameSync.left(game, seat, me)));
+        }
+        resultText = "正在向服务器确认结果…";
+        online.reportResult(Json.map("winner", (double) winnerSeat, "stats", stats, "reason", reason,
+                "mismatch", (double) mismatches));
+    }
+
+    private void showResult(Map<String, Object> r) {
+        if ("void".equals(Json.str(r.get("status")))) {
+            resultText = "本局结果无效：" + ("disputed".equals(Json.str(r.get("note"))) ? "双方记录不一致" : "检测到异常");
+        } else {
+            Map<String, Object> res = Json.obj(r.get("result"));
+            if (res != null) {
+                java.util.List<?> delta = res.get("delta") instanceof java.util.List ? (java.util.List<?>) res.get("delta") : null;
+                java.util.List<?> xp = res.get("xp") instanceof java.util.List ? (java.util.List<?>) res.get("xp") : null;
+                int me = myLastSeat;
+                int d = delta != null ? (int) Json.num(delta.get(me), 0) : 0;
+                int x = xp != null ? (int) Json.num(xp.get(me), 0) : 0;
+                resultText = ("ranked".equals(Json.str(res.get("mode"))) ? "排名分 " + (d >= 0 ? "+" : "") + d + "   " : "")
+                        + "经验 +" + x;
+            }
+        }
+        refreshMe();
+        invalidate();
+    }
+
+    private int myLastSeat;
 
     private void remoteAim(double a, double x, double y) {
         if (phase != REMOTE || game == null) return;
@@ -353,11 +534,12 @@ public class GameView extends View {
         }
     }
 
-    private void winByDefault(String why) {
+    private void winByDefault(String why, String reason) {
         if (game == null || game.winner >= 0 || !onlineGame) return;
         game.winner = 0;
         game.message = why;
         phase = OVER;
+        sendReport(reason);
         endOnline(false);
         invalidate();
     }
@@ -367,10 +549,12 @@ public class GameView extends View {
             game.winner = 1;
             game.message = "你离开了对局";
             phase = OVER;
+            resultText = "ranked".equals(mode) ? "中途离开会被扣排名分" : null;
         }
         endOnline(true);
         leaveConfirm = false;
         screen = MENU;
+        refreshMe();
         invalidate();
     }
 
@@ -384,16 +568,50 @@ public class GameView extends View {
             power = 0;
             online.sendMove(moveCount, GameSync.timeoutMove());
             game.timeoutFoul();
-            online.sendState(moveCount, GameSync.state(game, myShared()));
+            sendMyState();
             moveCount++;
             nextOnlineTurn();
         } else if (phase == REMOTE && t > SHOT_CLOCK + REMOTE_GRACE) {
-            winByDefault("对手长时间没有反应，判定你获胜");
+            winByDefault("对手长时间没有反应，判定你获胜", "dc");
         }
+    }
+
+    /** After our shot: count its stats for our seat and send the table plus the stats. */
+    private void sendMyState() {
+        int[] shot = GameSync.shotStats(game, 0);
+        int me = myShared();
+        for (int k = 0; k < 4; k++) seatStats[me][k] += shot[k];
+        Map<String, Object> st = GameSync.state(game, me);
+        GameSync.putStats(st, shot);
+        if (online != null) online.sendState(moveCount, st);
     }
 
     private double shotClockLeft() {
         return Math.max(0, SHOT_CLOCK - (System.nanoTime() - turnStart) / 1e9);
+    }
+
+    private void showChat(int side, String text) {
+        chatText[side] = text;
+        chatAt[side] = System.nanoTime();
+        invalidate();
+    }
+
+    private void askChat() {
+        if (online == null) return;
+        final android.widget.EditText input = new android.widget.EditText(getContext());
+        input.setSingleLine(true);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(40)});
+        new android.app.AlertDialog.Builder(getContext())
+                .setTitle("聊天")
+                .setView(input)
+                .setPositiveButton("发送", (d, w) -> {
+                    String t = input.getText().toString().trim();
+                    if (t.isEmpty() || online == null) return;
+                    online.sendChat(t);
+                    showChat(0, t);
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void shoot() {
@@ -418,7 +636,7 @@ public class GameView extends View {
                 phase = SYNC;
                 pumpRemote();
             } else {
-                if (online != null) online.sendState(moveCount, GameSync.state(game, myShared()));
+                sendMyState();
                 moveCount++;
                 nextOnlineTurn();
             }
@@ -430,6 +648,14 @@ public class GameView extends View {
             return;
         }
         calledManual = false;
+        if ("solo".equals(mode)) {
+            // Playing yourself: whoever shoots next is always shown as player 0.
+            if (game.current == 1) game.swapSides();
+            phase = IDLE;
+            lastValidX = game.w.x[0];
+            lastValidY = game.w.y[0];
+            return;
+        }
         if (game.current == 1) {
             startAi();
         } else {
@@ -621,6 +847,7 @@ public class GameView extends View {
             drawBanner(c);
             if (spinOpen) drawSpinPicker(c);
             if (cheatOpen) drawCheatMenu(c);
+            if (overlay != OV_NONE) drawOverlay(c);
             if (leaveConfirm) drawLeaveConfirm(c);
             if (phase == OVER) drawOver(c);
         }
@@ -638,42 +865,435 @@ public class GameView extends View {
         return (System.nanoTime() - messageAt) / 1e9 < 3.6;
     }
 
+    // ---------------------------------------------------------------- main menu
+
+    private final RectF meBtn = new RectF(), rankBtn = new RectF(), friendsBtn = new RectF();
+    private final RectF[] modeBtns = {new RectF(), new RectF(), new RectF(), new RectF()};
+    private static final String[] MODE_LABELS = {"AI 对战", "排名战", "休闲池", "独战"};
+    private static final String[] MODE_SUBS = {"跟电脑打", "真人 · 计排名分", "真人 · 不计分", "自己跟自己打"};
+    private static final int[] TIER_COLORS = {0xFFC07A4A, 0xFFB8C0CC, 0xFFE8C04A, 0xFF7FD8E0, 0xFF8AB4FF, 0xFFFF7A7A};
+
     private void drawMenu(Canvas c) {
         float cx = vw / 2f;
+        Account.Profile p = me();
+
+        // Level and name, top left
+        float br = vh * 0.055f, bx = 14 * dp + br, by = 12 * dp + br;
+        fill.setShader(null);
+        fill.setColor(0xFF2E7D4F);
+        c.drawCircle(bx, by, br, fill);
         text.setColor(Color.WHITE);
-        text.setTextSize(vh * 0.11f);
-        c.drawText("Yixin 撞球", cx, vh * 0.22f, text);
-        text.setColor(0xFFA0A8B8);
+        text.setTextSize(br * 0.62f);
+        c.drawText("Lv" + (p != null ? p.level : 1), bx, by + text.getTextSize() * 0.35f, text);
+        text.setTextAlign(Paint.Align.LEFT);
         text.setTextSize(vh * 0.045f);
-        c.drawText("8 球 · 人机对战", cx, vh * 0.31f, text);
+        String nm = displayName();
+        c.drawText(nm, bx + br + 10 * dp, by + text.getTextSize() * 0.35f, text);
+        meBtn.set(0, 0, bx + br + 14 * dp + text.measureText(nm), by + br + 6 * dp);
+        text.setTextAlign(Paint.Align.CENTER);
+
+        // Rank, top centre
+        int r = p != null ? p.r : 0;
+        int ti = Account.tierIndex(r, myWorldRank);
+        String rankLine = Account.tierLabel(r, myWorldRank) + (myWorldRank > 0 ? "   世界 #" + myWorldRank : "");
+        text.setTextSize(vh * 0.042f);
+        float rw = text.measureText(rankLine) + 40 * dp;
+        rankBtn.set(cx - rw / 2, 10 * dp, cx + rw / 2, 10 * dp + vh * 0.1f);
+        button(c, rankBtn, "", 0xFF20242C, TIER_COLORS[ti]);
+        text.setColor(TIER_COLORS[ti]);
+        text.setTextSize(vh * 0.042f);
+        c.drawText(rankLine, cx, rankBtn.centerY() + text.getTextSize() * 0.35f, text);
 
         text.setColor(Color.WHITE);
-        text.setTextSize(vh * 0.05f);
-        c.drawText("AI 难度", cx, vh * 0.45f, text);
-        float bw = vw * 0.11f, gap = vw * 0.015f, bh = vh * 0.11f;
+        text.setTextSize(vh * 0.09f);
+        c.drawText("Yixin 撞球", cx, vh * 0.3f, text);
+
+        // AI difficulty
+        text.setColor(0xFFA0A8B8);
+        text.setTextSize(vh * 0.035f);
+        c.drawText("AI 难度", cx, vh * 0.39f, text);
+        float bw = vw * 0.09f, gap = vw * 0.012f, bh = vh * 0.08f;
         float total = 5 * bw + 4 * gap;
-        float x0 = cx - total / 2, y0 = vh * 0.5f;
+        float x0 = cx - total / 2, y0 = vh * 0.41f;
         for (int i = 0; i < 5; i++) {
-            RectF r = levelBtns[i];
-            r.set(x0 + i * (bw + gap), y0, x0 + i * (bw + gap) + bw, y0 + bh);
+            RectF rr = levelBtns[i];
+            rr.set(x0 + i * (bw + gap), y0, x0 + i * (bw + gap) + bw, y0 + bh);
             boolean sel = level == i + 1;
-            button(c, r, AI.LEVEL_NAMES[i], sel ? 0xFF2E7D4F : 0xFF2A2F3A, sel ? 0xFF6FE39B : 0xFF444B5A);
+            button(c, rr, AI.LEVEL_NAMES[i], sel ? 0xFF2E7D4F : 0xFF2A2F3A, sel ? 0xFF6FE39B : 0xFF444B5A);
         }
 
-        float sw = vw * 0.24f, sh = vh * 0.12f, sy = vh * 0.66f;
-        onlineBtn.set(cx - sw / 2, vh * 0.82f, cx + sw / 2, vh * 0.82f + sh);
-        button(c, onlineBtn, "在线配对（真人）", 0xFF2A4A7A, 0xFF70A0E0);
+        // Four modes
+        float mw = vw * 0.22f, mh = vh * 0.16f, mg = vw * 0.02f;
+        int[] bg = {0xFF2E7D4F, 0xFF6A3A12, 0xFF2A4A7A, 0xFF3A2F5A};
+        int[] bd = {0xFF6FE39B, 0xFFFFB74D, 0xFF70A0E0, 0xFFB39DDB};
+        for (int i = 0; i < 4; i++) {
+            float mx = cx + (i % 2 == 0 ? -mw - mg / 2 : mg / 2);
+            float my = vh * (i < 2 ? 0.53f : 0.72f);
+            modeBtns[i].set(mx, my, mx + mw, my + mh);
+            button(c, modeBtns[i], "", bg[i], bd[i]);
+            text.setColor(Color.WHITE);
+            text.setTextSize(mh * 0.32f);
+            c.drawText(MODE_LABELS[i], modeBtns[i].centerX(), my + mh * 0.48f, text);
+            text.setColor(0xCCFFFFFF);
+            text.setTextSize(mh * 0.19f);
+            c.drawText(MODE_SUBS[i], modeBtns[i].centerX(), my + mh * 0.8f, text);
+        }
+
         if (gameInProgress()) {
-            continueBtn.set(cx - sw - gap, sy, cx - gap, sy + sh);
-            startBtn.set(cx + gap, sy, cx + gap + sw, sy + sh);
-            button(c, continueBtn, onlineGame ? "回到对局" : "继续游戏", 0xFF2E7D4F, 0xFF6FE39B);
-            button(c, startBtn, "新游戏", 0xFF2A2F3A, 0xFF444B5A);
-        } else {
-            continueBtn.setEmpty();
-            startBtn.set(cx - sw / 2, sy, cx + sw / 2, sy + sh);
-            button(c, startBtn, "开始游戏", 0xFF2E7D4F, 0xFF6FE39B);
+            continueBtn.set(14 * dp, vh * 0.86f, 14 * dp + vw * 0.17f, vh * 0.96f);
+            button(c, continueBtn, onlineGame ? "回到对局" : "继续上一局", 0xFF2E7D4F, 0xFF6FE39B);
+        } else continueBtn.setEmpty();
+        startBtn.setEmpty();
+        onlineBtn.setEmpty();
+
+        friendsBtn.set(vw - 14 * dp - vw * 0.12f, vh * 0.86f, vw - 14 * dp, vh * 0.96f);
+        button(c, friendsBtn, "好友", 0xFF2A2F3A, 0xFF70A0E0);
+
+        if (accountError != null) {
+            text.setColor(0xFFFF8A80);
+            text.setTextSize(vh * 0.03f);
+            c.drawText(accountError, cx, vh * 0.94f, text);
+        }
+        if (overlay != OV_NONE) drawOverlay(c);
+    }
+
+    private void startMode(int i) {
+        switch (i) {
+            case 0:
+                mode = "ai";
+                breaker = 0;
+                newGame();
+                break;
+            case 1:
+                startSearch("ranked");
+                break;
+            case 2:
+                startSearch("casual");
+                break;
+            default:
+                startSolo();
         }
     }
+
+    private void startSolo() {
+        endOnline(false);
+        mode = "solo";
+        startGame(rnd.nextInt(2), rnd, new String[]{"玩家 A", "玩家 B"});
+        if (game.current == 1) game.swapSides();
+        invalidate();
+    }
+
+    // ---------------------------------------------------------------- overlays
+
+    private static final int OV_NONE = 0, OV_PROFILE = 1, OV_BOARD = 2, OV_FRIENDS = 3;
+    private int overlay = OV_NONE;
+    private Account.Profile shown;
+    private boolean shownIsMe, shownIsFriend;
+    private int shownRank = -1;
+    private java.util.List<Account.Entry> board = new java.util.ArrayList<>();
+    private int boardPage;
+    private java.util.List<Account.Profile> friendList = new java.util.ArrayList<>(), reqList = new java.util.ArrayList<>();
+    private String overlayStatus;
+    private boolean overlayLoading;
+    private final RectF ovPanel = new RectF(), ovClose = new RectF(), ovA = new RectF(), ovB = new RectF(), ovC = new RectF();
+    private final RectF ovPrev = new RectF(), ovNext = new RectF();
+    private final java.util.List<RectF> ovRows = new java.util.ArrayList<>();
+    private final java.util.List<RectF> ovAccept = new java.util.ArrayList<>(), ovDecline = new java.util.ArrayList<>();
+
+    /** Runs a blocking account call off the UI thread, then refreshes the overlay. */
+    private void load(Runnable work) {
+        overlayLoading = true;
+        overlayStatus = null;
+        invalidate();
+        new Thread(() -> {
+            try {
+                work.run();
+            } catch (RuntimeException e) {
+                Throwable t = e.getCause() != null ? e.getCause() : e;
+                post(() -> overlayStatus = t.getMessage());
+            }
+            post(() -> { overlayLoading = false; invalidate(); });
+        }).start();
+    }
+
+    private interface Io { void run() throws Exception; }
+
+    private Runnable io(Io f) {
+        return () -> {
+            try { f.run(); } catch (Exception e) { throw new RuntimeException(e); }
+        };
+    }
+
+    private void openProfile(String uid) {
+        final Account a = account();
+        if (a == null) return;
+        overlay = OV_PROFILE;
+        shown = null;
+        shownRank = -1;
+        load(io(() -> {
+            a.ensureSignedIn();
+            boolean self = uid == null || uid.equals(a.uid());
+            Account.Profile p = self ? a.loadMe() : a.load(uid);
+            if (p == null) throw new Exception(self ? "还没有资料，请先设定名字" : "找不到这个玩家");
+            int wr = a.worldRank(p.r);
+            boolean fr = !self && a.isFriend(p.uid);
+            post(() -> { shown = p; shownIsMe = self; shownIsFriend = fr; shownRank = wr; if (self) myWorldRank = wr; });
+        }));
+    }
+
+    private void openBoard() {
+        final Account a = account();
+        if (a == null) return;
+        overlay = OV_BOARD;
+        boardPage = 0;
+        load(io(() -> {
+            java.util.List<Account.Entry> l = a.leaderboard();
+            Account.Profile p = a.me != null ? a.me : a.loadMe();
+            int wr = p != null ? a.worldRank(p.r) : -1;
+            post(() -> { board = l; myWorldRank = wr; });
+        }));
+    }
+
+    private void openFriends() {
+        final Account a = account();
+        if (a == null) return;
+        overlay = OV_FRIENDS;
+        load(io(() -> {
+            if (a.me == null) a.loadMe();
+            java.util.List<Account.Profile> f = a.friends(), q = a.requests();
+            post(() -> { friendList = f; reqList = q; });
+        }));
+    }
+
+    private void drawOverlay(Canvas c) {
+        fill.setShader(null);
+        fill.setColor(0xC0000000);
+        c.drawRect(0, 0, vw, vh, fill);
+        ovPanel.set(vw * 0.2f, vh * 0.06f, vw * 0.8f, vh * 0.94f);
+        fill.setColor(0xFF1E222A);
+        c.drawRoundRect(ovPanel, 16 * dp, 16 * dp, fill);
+        ovClose.set(ovPanel.right - vh * 0.11f, ovPanel.top + vh * 0.02f, ovPanel.right - vh * 0.02f, ovPanel.top + vh * 0.11f);
+        button(c, ovClose, "✕", 0xFF2A2F3A, 0xFF444B5A);
+        ovA.setEmpty(); ovB.setEmpty(); ovC.setEmpty(); ovPrev.setEmpty(); ovNext.setEmpty();
+        ovRows.clear(); ovAccept.clear(); ovDecline.clear();
+        float left = ovPanel.left + vw * 0.03f, right = ovPanel.right - vw * 0.03f;
+        float y = ovPanel.top + vh * 0.1f;
+        text.setTextAlign(Paint.Align.LEFT);
+        if (overlay == OV_PROFILE) {
+            if (shown != null) {
+                Account.Profile p = shown;
+                text.setColor(Color.WHITE);
+                text.setTextSize(vh * 0.06f);
+                c.drawText(p.name, left, y, text);
+                text.setTextSize(vh * 0.035f);
+                text.setColor(0xFF9AA3B5);
+                c.drawText("Lv " + p.level + "    ID " + p.code + (shownIsMe ? "" : (account().online(p) ? "    在线" : "")), left, y + vh * 0.06f, text);
+                int ti = Account.tierIndex(p.r, shownRank);
+                text.setColor(TIER_COLORS[ti]);
+                text.setTextSize(vh * 0.05f);
+                c.drawText(Account.tierLabel(p.r, shownRank) + (shownRank > 0 ? "    世界 #" + shownRank : ""), left, y + vh * 0.15f, text);
+                text.setColor(Color.WHITE);
+                text.setTextSize(vh * 0.04f);
+                float ly = y + vh * 0.26f;
+                c.drawText("排名战  " + p.rg + " 场    胜率 " + p.winRate(p.rw, p.rg), left, ly, text);
+                c.drawText("休闲池  " + p.cg + " 场    胜率 " + p.winRate(p.cw, p.cg), left, ly + vh * 0.07f, text);
+                c.drawText("总计    " + p.games + " 场    胜率 " + p.winRate(p.wins, p.games), left, ly + vh * 0.14f, text);
+                text.setTextAlign(Paint.Align.CENTER);
+                float bwid = (right - left - 2 * vw * 0.02f) / 3, byy = ovPanel.bottom - vh * 0.16f;
+                if (shownIsMe) {
+                    ovA.set(left, byy, left + bwid, byy + vh * 0.11f);
+                    button(c, ovA, "改名", 0xFF2A2F3A, 0xFF70A0E0);
+                } else {
+                    ovA.set(left, byy, left + bwid, byy + vh * 0.11f);
+                    button(c, ovA, shownIsFriend ? "删除好友" : "加好友", 0xFF2A4A7A, 0xFF70A0E0);
+                    ovB.set(left + bwid + vw * 0.02f, byy, left + 2 * bwid + vw * 0.02f, byy + vh * 0.11f);
+                    button(c, ovB, "检举", 0xFF5A2A2A, 0xFFE07070);
+                }
+            }
+        } else if (overlay == OV_BOARD) {
+            text.setColor(Color.WHITE);
+            text.setTextSize(vh * 0.055f);
+            c.drawText("世界排行", left, y, text);
+            text.setTextSize(vh * 0.036f);
+            float rowH = vh * 0.058f, ry = y + vh * 0.07f;
+            int from = boardPage * 10;
+            for (int i = from; i < Math.min(board.size(), from + 10); i++) {
+                Account.Entry e = board.get(i);
+                boolean mine = account() != null && e.uid.equals(account().uid());
+                int ti = Account.tierIndex(e.r, e.rank);
+                text.setColor(mine ? 0xFFFFD54F : Color.WHITE);
+                c.drawText("#" + e.rank, left, ry, text);
+                c.drawText(e.name, left + vw * 0.07f, ry, text);
+                text.setColor(TIER_COLORS[ti]);
+                text.setTextAlign(Paint.Align.RIGHT);
+                c.drawText(Account.tierLabel(e.r, e.rank), right, ry, text);
+                text.setTextAlign(Paint.Align.LEFT);
+                RectF row = new RectF(left, ry - rowH * 0.7f, right, ry + rowH * 0.3f);
+                ovRows.add(row);
+                ry += rowH;
+            }
+            if (board.isEmpty() && !overlayLoading) {
+                text.setColor(0xFF9AA3B5);
+                c.drawText("还没有人打过排名战", left, ry, text);
+            }
+            text.setTextAlign(Paint.Align.CENTER);
+            float byy = ovPanel.bottom - vh * 0.12f;
+            if (boardPage > 0) {
+                ovPrev.set(left, byy, left + vw * 0.1f, byy + vh * 0.09f);
+                button(c, ovPrev, "上一页", 0xFF2A2F3A, 0xFF444B5A);
+            }
+            if ((boardPage + 1) * 10 < board.size()) {
+                ovNext.set(right - vw * 0.1f, byy, right, byy + vh * 0.09f);
+                button(c, ovNext, "下一页", 0xFF2A2F3A, 0xFF444B5A);
+            }
+            Account.Profile p = me();
+            text.setColor(0xFFFFD54F);
+            text.setTextSize(vh * 0.036f);
+            c.drawText("你的排名：" + (myWorldRank > 0 ? (myWorldRank > 1000 ? "1000+" : "#" + myWorldRank) : "—")
+                    + "   " + (p != null ? Account.tierLabel(p.r, myWorldRank) : ""), (left + right) / 2, byy + vh * 0.06f, text);
+        } else if (overlay == OV_FRIENDS) {
+            Account.Profile p = me();
+            text.setColor(Color.WHITE);
+            text.setTextSize(vh * 0.055f);
+            c.drawText("好友", left, y, text);
+            text.setTextSize(vh * 0.035f);
+            text.setColor(0xFF9AA3B5);
+            c.drawText("我的 ID：" + (p != null ? p.code : "—") + "（把它告诉朋友）", left + vw * 0.08f, y, text);
+            text.setTextAlign(Paint.Align.CENTER);
+            ovA.set(right - vw * 0.13f, y - vh * 0.06f, right - vh * 0.13f, y + vh * 0.02f);
+            button(c, ovA, "添加好友", 0xFF2E7D4F, 0xFF6FE39B);
+            text.setTextAlign(Paint.Align.LEFT);
+            float ry = y + vh * 0.09f, rowH = vh * 0.075f;
+            for (Account.Profile q : reqList) {
+                if (ry > ovPanel.bottom - rowH) break;
+                text.setColor(0xFFFFD54F);
+                text.setTextSize(vh * 0.036f);
+                c.drawText(q.name + " 想加你为好友", left, ry, text);
+                text.setTextAlign(Paint.Align.CENTER);
+                RectF ac = new RectF(right - vw * 0.2f, ry - rowH * 0.6f, right - vw * 0.11f, ry + rowH * 0.25f);
+                RectF de = new RectF(right - vw * 0.1f, ry - rowH * 0.6f, right, ry + rowH * 0.25f);
+                button(c, ac, "接受", 0xFF2E7D4F, 0xFF6FE39B);
+                button(c, de, "拒绝", 0xFF2A2F3A, 0xFF444B5A);
+                ovAccept.add(ac);
+                ovDecline.add(de);
+                text.setTextAlign(Paint.Align.LEFT);
+                ry += rowH;
+            }
+            for (Account.Profile f : friendList) {
+                if (ry > ovPanel.bottom - rowH * 0.5f) break;
+                boolean on = account().online(f);
+                fill.setColor(on ? 0xFF6FE39B : 0xFF555B66);
+                c.drawCircle(left + 6 * dp, ry - vh * 0.012f, 5 * dp, fill);
+                text.setColor(Color.WHITE);
+                text.setTextSize(vh * 0.038f);
+                c.drawText(f.name + "   Lv " + f.level, left + 18 * dp, ry, text);
+                int ti = Account.tierIndex(f.r, -1);
+                text.setColor(TIER_COLORS[ti]);
+                text.setTextAlign(Paint.Align.RIGHT);
+                c.drawText((on ? "在线  " : "离线  ") + Account.tierLabel(f.r, -1), right, ry, text);
+                text.setTextAlign(Paint.Align.LEFT);
+                ovRows.add(new RectF(left, ry - rowH * 0.7f, right, ry + rowH * 0.3f));
+                ry += rowH;
+            }
+            if (friendList.isEmpty() && reqList.isEmpty() && !overlayLoading) {
+                text.setColor(0xFF9AA3B5);
+                text.setTextSize(vh * 0.036f);
+                c.drawText("还没有好友。按「添加好友」输入朋友的 ID。", left, ry, text);
+            }
+        }
+        text.setTextAlign(Paint.Align.CENTER);
+        if (overlayLoading || overlayStatus != null) {
+            text.setColor(overlayStatus != null ? 0xFFFF8A80 : 0xFF9AA3B5);
+            text.setTextSize(vh * 0.034f);
+            c.drawText(overlayStatus != null ? overlayStatus : "载入中…", vw / 2f, ovPanel.bottom - vh * 0.025f, text);
+        }
+    }
+
+    private boolean overlayTouch(MotionEvent e) {
+        if (e.getActionMasked() != MotionEvent.ACTION_UP) return true;
+        float x = e.getX(), y = e.getY();
+        final Account a = account();
+        if (ovClose.contains(x, y) || !ovPanel.contains(x, y)) {
+            overlay = OV_NONE;
+            return true;
+        }
+        if (a == null) return true;
+        if (overlay == OV_PROFILE && shown != null) {
+            final Account.Profile p = shown;
+            if (shownIsMe && ovA.contains(x, y)) {
+                overlay = OV_NONE;
+                askName(true);
+            } else if (!shownIsMe && ovA.contains(x, y)) {
+                final boolean was = shownIsFriend;
+                load(io(() -> {
+                    if (was) a.unfriend(p.uid);
+                    else a.request(p.uid);
+                    post(() -> { shownIsFriend = false; overlayStatus = was ? "已删除好友" : "已送出好友邀请"; });
+                }));
+            } else if (!shownIsMe && ovB.contains(x, y)) {
+                askReport(p);
+            }
+        } else if (overlay == OV_BOARD) {
+            if (ovPrev.contains(x, y)) boardPage--;
+            else if (ovNext.contains(x, y)) boardPage++;
+            else {
+                for (int i = 0; i < ovRows.size(); i++) {
+                    if (ovRows.get(i).contains(x, y)) { openProfile(board.get(boardPage * 10 + i).uid); break; }
+                }
+            }
+        } else if (overlay == OV_FRIENDS) {
+            if (ovA.contains(x, y)) { askFriendCode(); return true; }
+            for (int i = 0; i < ovAccept.size(); i++) {
+                final Account.Profile q = reqList.get(i);
+                if (ovAccept.get(i).contains(x, y)) { load(io(() -> { a.accept(q.uid); post(this::openFriends); })); return true; }
+                if (ovDecline.get(i).contains(x, y)) { load(io(() -> { a.decline(q.uid); post(this::openFriends); })); return true; }
+            }
+            for (int i = 0; i < ovRows.size() && i < friendList.size(); i++) {
+                if (ovRows.get(i).contains(x, y)) { openProfile(friendList.get(i).uid); return true; }
+            }
+        }
+        return true;
+    }
+
+    private void askFriendCode() {
+        final android.widget.EditText input = new android.widget.EditText(getContext());
+        input.setSingleLine(true);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        input.setHint("朋友的 ID（6 位数字）");
+        new android.app.AlertDialog.Builder(getContext())
+                .setTitle("添加好友")
+                .setView(input)
+                .setPositiveButton("送出", (d, w) -> {
+                    final String code = input.getText().toString().trim();
+                    final Account a = account();
+                    if (code.isEmpty() || a == null) return;
+                    load(io(() -> {
+                        String n = a.requestByCode(code);
+                        post(() -> overlayStatus = "已向 " + n + " 送出好友邀请");
+                    }));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void askReport(final Account.Profile p) {
+        new android.app.AlertDialog.Builder(getContext())
+                .setTitle("检举 " + p.name)
+                .setItems(Account.REPORT_LABELS, (d, which) -> {
+                    final Account a = account();
+                    if (a == null) return;
+                    final String room = online != null ? online.room() : lastRoom;
+                    final String said = chatText[1];
+                    load(io(() -> {
+                        a.report(p.uid, Account.REPORT_KEYS[which], room, which == 2 ? said : null);
+                        post(() -> overlayStatus = "已送出检举，谢谢你的回报");
+                    }));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private String lastRoom;
 
     private void button(Canvas c, RectF r, String label, int bg, int border) {
         fill.setShader(null);
@@ -999,17 +1619,47 @@ public class GameView extends View {
         float lx = vw * 0.5f - pw - vw * 0.06f, rx = vw * 0.5f + vw * 0.06f;
         if (onlineGame) {
             cheatBtn.setEmpty();
-            text.setColor(0xFF70A0E0);
+            chatBtn.set(vw * 0.5f - vw * 0.05f, hud * 0.18f, vw * 0.5f + vw * 0.05f, hud * 0.82f);
+            button(c, chatBtn, "聊天", 0xFF2A4A7A, 0xFF70A0E0);
+        } else if ("solo".equals(mode)) {
+            cheatBtn.setEmpty();
+            chatBtn.setEmpty();
+            text.setColor(0xFFB39DDB);
             text.setTextSize(hud * 0.26f);
-            c.drawText("在线", vw / 2f, hud * 0.6f, text);
+            c.drawText("独战", vw / 2f, hud * 0.6f, text);
         } else {
+            chatBtn.setEmpty();
             cheatBtn.set(vw * 0.5f - vw * 0.05f, hud * 0.18f, vw * 0.5f + vw * 0.05f, hud * 0.82f);
             boolean anyCheat = cheatTraj || cheatPocket || cheatAi || cheatAuto;
             button(c, cheatBtn, "作弊", anyCheat ? 0xFF6A3A12 : 0xFF2A2F3A, anyCheat ? 0xFFFFB74D : 0xFF444B5A);
         }
-        playerPanel(c, 0, lx, pw, "你");
-        playerPanel(c, 1, rx, pw, onlineGame || game.names[1].startsWith("玩家") ? game.names[1] : "AI · " + AI.LEVEL_NAMES[level - 1]);
+        String n0 = "solo".equals(mode) ? game.names[0] : displayName();
+        String n1 = "ai".equals(mode) ? "AI · " + AI.LEVEL_NAMES[level - 1] : game.names[1];
+        playerPanel(c, 0, lx, pw, n0);
+        playerPanel(c, 1, rx, pw, n1);
+        oppPanel.set(rx, hud * 0.12f, rx + pw, hud * 0.88f);
+        // Chat lines under each player's name, fading out.
+        for (int side = 0; side < 2; side++) {
+            if (chatText[side] == null) continue;
+            double age = (System.nanoTime() - chatAt[side]) / 1e9;
+            if (age > 7) { chatText[side] = null; continue; }
+            int alpha = age < 5 ? 255 : (int) (255 * (7 - age) / 2);
+            float cx = (side == 0 ? lx : rx) + pw / 2;
+            text.setTextSize(hud * 0.24f);
+            float tw = text.measureText(chatText[side]);
+            RectF bub = new RectF(cx - tw / 2 - 10 * dp, hud * 0.94f, cx + tw / 2 + 10 * dp, hud * 0.94f + hud * 0.36f);
+            fill.setShader(null);
+            fill.setColor(0xE0FFFFFF);
+            fill.setAlpha(alpha * 0xE0 / 255);
+            c.drawRoundRect(bub, bub.height() / 2, bub.height() / 2, fill);
+            text.setColor(0xFF111111);
+            text.setAlpha(alpha);
+            c.drawText(chatText[side], cx, bub.centerY() + text.getTextSize() * 0.35f, text);
+            text.setAlpha(255);
+        }
     }
+
+    private final RectF chatBtn = new RectF(), oppPanel = new RectF();
 
     private void playerPanel(Canvas c, int p, float x, float w, String name) {
         RectF r = new RectF(x, hud * 0.12f, x + w, hud * 0.88f);
@@ -1262,10 +1912,17 @@ public class GameView extends View {
         c.drawRect(0, 0, vw, vh, fill);
         text.setColor(game.winner == 0 ? 0xFF6FE39B : 0xFFFF8A80);
         text.setTextSize(vh * 0.12f);
-        c.drawText(game.winner == 0 ? "你赢了！" : (onlineOver() ? oppName + " 获胜" : "AI 获胜"), vw / 2f, vh * 0.38f, text);
+        String title = "solo".equals(mode) ? game.names[game.winner] + " 获胜"
+                : game.winner == 0 ? "你赢了！" : (onlineOver() ? oppName + " 获胜" : "AI 获胜");
+        if ("solo".equals(mode)) text.setColor(0xFFB39DDB);
+        c.drawText(title, vw / 2f, vh * 0.34f, text);
         text.setColor(Color.WHITE);
         text.setTextSize(vh * 0.045f);
-        c.drawText(game.message, vw / 2f, vh * 0.5f, text);
+        c.drawText(game.message, vw / 2f, vh * 0.45f, text);
+        if (resultText != null && onlineOver()) {
+            text.setColor(0xFFFFD54F);
+            c.drawText(resultText, vw / 2f, vh * 0.54f, text);
+        }
         float bw = vw * 0.2f, bh = vh * 0.12f, gap = vw * 0.02f, y = vh * 0.62f;
         againBtn.set(vw / 2f - bw - gap, y, vw / 2f - gap, y + bh);
         overMenuBtn.set(vw / 2f + gap, y, vw / 2f + gap + bw, y + bh);
@@ -1274,7 +1931,7 @@ public class GameView extends View {
     }
 
     private boolean onlineOver() {
-        return game != null && game.names[1].equals(oppName) && !game.names[1].equals("AI");
+        return "ranked".equals(mode) || "casual".equals(mode);
     }
 
     private void drawSearching(Canvas c) {
@@ -1481,12 +2138,9 @@ public class GameView extends View {
             return true;
         }
 
+        if (overlay != OV_NONE) return overlayTouch(e);
+
         if (screen == MENU) {
-            if (act == MotionEvent.ACTION_UP && onlineBtn.contains(x, y)) {
-                if (onlineGame && gameInProgress()) { screen = PLAY; return true; }
-                startSearch();
-                return true;
-            }
             if (act == MotionEvent.ACTION_UP) {
                 for (int i = 0; i < 5; i++) {
                     if (levelBtns[i].contains(x, y)) {
@@ -1497,13 +2151,19 @@ public class GameView extends View {
                 if (continueBtn.contains(x, y) && gameInProgress()) {
                     screen = PLAY;
                     lastNs = 0;
-                } else if (startBtn.contains(x, y)) {
-                    if (onlineGame && gameInProgress()) {
-                        leaveConfirm = true;
-                        screen = PLAY;
-                    } else {
-                        breaker = 0;
-                        newGame();
+                } else if (meBtn.contains(x, y)) {
+                    openProfile(null);
+                } else if (rankBtn.contains(x, y)) {
+                    openBoard();
+                } else if (friendsBtn.contains(x, y)) {
+                    openFriends();
+                } else {
+                    for (int i = 0; i < 4; i++) {
+                        if (!modeBtns[i].contains(x, y)) continue;
+                        if (onlineGame && gameInProgress()) {
+                            leaveConfirm = true;
+                            screen = PLAY;
+                        } else startMode(i);
                     }
                 }
                 invalidate();
@@ -1514,7 +2174,8 @@ public class GameView extends View {
         if (phase == OVER) {
             if (act == MotionEvent.ACTION_UP) {
                 if (againBtn.contains(x, y)) {
-                    if (onlineOver()) startSearch();
+                    if (onlineOver()) startSearch(mode);
+                    else if ("solo".equals(mode)) startSolo();
                     else {
                         breaker = 1 - breaker;
                         newGame();
@@ -1531,6 +2192,14 @@ public class GameView extends View {
             touchMode = T_NONE;
             if (onlineGame) leaveConfirm = true;
             else screen = MENU;
+            return true;
+        }
+        if (act == MotionEvent.ACTION_UP && onlineGame && chatBtn.contains(x, y)) {
+            askChat();
+            return true;
+        }
+        if (act == MotionEvent.ACTION_UP && onlineGame && oppUid != null && oppPanel.contains(x, y)) {
+            openProfile(oppUid);
             return true;
         }
         if (act == MotionEvent.ACTION_DOWN && !onlineGame && cheatBtn.contains(x, y)) {

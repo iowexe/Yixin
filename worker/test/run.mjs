@@ -1,0 +1,175 @@
+// Server logic tests against an in-memory stand-in for the Firebase REST API.
+import { handle, levelOf, tierOf, rankDelta, DB } from "../src/index.js";
+
+let failures = 0;
+const check = (cond, msg) => { if (!cond) { failures++; console.log("FAIL:", msg); } else console.log("ok  ", msg); };
+
+// ---------------------------------------------------------------- fake database
+const root = {};
+let clock = 1_000_000;
+const parts = (p) => p.split("/").filter(Boolean);
+const getAt = (p) => { let c = root; for (const k of parts(p)) { if (c == null || typeof c !== "object") return null; c = c[k]; } return c === undefined ? null : c; };
+const clone = (v) => (v == null ? null : JSON.parse(JSON.stringify(v)));
+const resolve = (v) => {
+  if (v && typeof v === "object") {
+    if (v[".sv"] === "timestamp") return clock;
+    const o = Array.isArray(v) ? [] : {};
+    for (const k of Object.keys(v)) { const r = resolve(v[k]); if (r !== null && r !== undefined) o[k] = r; }
+    return Object.keys(o).length ? o : null;
+  }
+  return v;
+};
+const setAt = (p, v) => {
+  const ks = parts(p); let c = root;
+  for (let i = 0; i < ks.length - 1; i++) { if (c[ks[i]] == null || typeof c[ks[i]] !== "object") c[ks[i]] = {}; c = c[ks[i]]; }
+  const last = ks[ks.length - 1];
+  if (v === null || v === undefined) delete c[last]; else c[last] = v;
+};
+const etagOf = (p) => { const s = JSON.stringify(getAt(p)); let h = 0; for (const ch of s || "null") h = (h * 31 + ch.charCodeAt(0)) | 0; return "e" + h; };
+
+async function fakeFetch(url, opt = {}) {
+  await new Promise((r) => setTimeout(r, Math.random() * 3));
+  const u = new URL(url);
+  if (!url.startsWith(DB)) throw new Error("unexpected fetch " + url);
+  if (u.searchParams.get("auth") !== "secret") return new Response("denied", { status: 401 });
+  const path = decodeURIComponent(u.pathname.replace(/\.json$/, ""));
+  const h = opt.headers || {};
+  const method = opt.method || "GET";
+  clock += 1;
+  if (method === "GET") {
+    return new Response(JSON.stringify(clone(getAt(path))), { status: 200, headers: { ETag: etagOf(path) } });
+  }
+  if (h["if-match"] && h["if-match"] !== etagOf(path)) return new Response("conflict", { status: 412 });
+  const body = opt.body === undefined ? null : JSON.parse(opt.body);
+  if (method === "PUT") setAt(path, resolve(body));
+  else if (method === "PATCH") for (const [k, v] of Object.entries(body)) setAt(path + "/" + k, resolve(v));
+  else if (method === "DELETE") setAt(path, null);
+  return new Response(JSON.stringify(body), { status: 200 });
+}
+
+const env = { FIREBASE_DB_SECRET: "secret", ADMIN_KEY: "adm", TEST_MODE: "1" };
+async function call(uid, path, body) {
+  const req = new Request("https://w.example" + path, {
+    method: "POST", headers: { authorization: "Bearer test:" + uid, "content-type": "application/json" }, body: JSON.stringify(body || {}),
+  });
+  const r = await handle(req, env, fakeFetch);
+  return { status: r.status, body: await r.json() };
+}
+
+// ---------------------------------------------------------------- pure functions
+check(levelOf(0) === 1 && levelOf(100) === 2 && levelOf(224) === 2 && levelOf(225) === 3, "levels");
+check(tierOf(0).tier === "铜" && tierOf(150).tier === "银" && tierOf(150).points === 50 && tierOf(520).tier === "冠军" && tierOf(520).points === 20, "tiers");
+const big = rankDelta(0, [{ pots: 7, bank: 2, combo: 1, fouls: 0, left: 0 }, { pots: 1, bank: 0, combo: 0, fouls: 3, left: 6 }], [100, 100], "normal");
+const close = rankDelta(0, [{ pots: 7, bank: 0, combo: 0, fouls: 2, left: 0 }, { pots: 6, bank: 1, combo: 0, fouls: 0, left: 1 }], [100, 100], "normal");
+check(big.gain > close.gain && big.loss > close.loss, `dominant win scores more (+${big.gain}/-${big.loss} vs +${close.gain}/-${close.loss})`);
+const upset = rankDelta(0, [{ pots: 7, bank: 0, combo: 0, fouls: 0, left: 0 }, { pots: 3, bank: 0, combo: 0, fouls: 0, left: 4 }], [100, 400], "normal");
+const norm = rankDelta(0, [{ pots: 7, bank: 0, combo: 0, fouls: 0, left: 0 }, { pots: 3, bank: 0, combo: 0, fouls: 0, left: 4 }], [100, 100], "normal");
+check(upset.gain > norm.gain && upset.loss < norm.loss, "beating a stronger player is worth more");
+
+// ---------------------------------------------------------------- register
+let r = await call("uAAAAAAAAAAA", "/register", { name: "A" });
+check(r.status === 400, "one-letter name rejected");
+r = await call("uAAAAAAAAAAA", "/register", { name: "  阿明  " });
+check(r.status === 200 && r.body.name === "阿明" && r.body.code === "100001", "register gets a friend code");
+const users = ["uBBBBBBBBBBB", "uCCCCCCCCCCC", "uDDDDDDDDDDD", "uEEEEEEEEEEE", "uFFFFFFFFFFF"];
+await Promise.all(users.map((u, i) => call(u, "/register", { name: "玩家" + i })));
+const codes = new Set(Object.values(root.users).map((x) => x.public.code));
+check(codes.size === 6, "6 unique friend codes under concurrent sign-ups");
+r = await call("uAAAAAAAAAAA", "/register", { name: "阿明二号" });
+check(root.users.uAAAAAAAAAAA.public.name === "阿明二号" && root.users.uAAAAAAAAAAA.public.code === "100001", "rename keeps code");
+
+// ---------------------------------------------------------------- matchmaking by rating
+root.users.uCCCCCCCCCCC.public.r = 420;   // diamond
+root.users.uDDDDDDDDDDD.public.r = 410;
+root.users.uBBBBBBBBBBB.public.r = 30;
+root.users.uAAAAAAAAAAA.public.r = 20;
+const res = await Promise.all(["uAAAAAAAAAAA", "uBBBBBBBBBBB", "uCCCCCCCCCCC", "uDDDDDDDDDDD"].map((u) => call(u, "/queue", { mode: "ranked" })));
+// Poll until all matched
+const roomOf = {};
+res.forEach((q, i) => { const u = ["uAAAAAAAAAAA", "uBBBBBBBBBBB", "uCCCCCCCCCCC", "uDDDDDDDDDDD"][i]; if (q.body.status === "matched") roomOf[u] = q.body.room; });
+for (let round = 0; round < 6; round++) {
+  for (const u of ["uAAAAAAAAAAA", "uBBBBBBBBBBB", "uCCCCCCCCCCC", "uDDDDDDDDDDD"]) {
+    if (roomOf[u]) continue;
+    const q = await call(u, "/queue", { mode: "ranked" });
+    if (q.body.status === "matched") roomOf[u] = q.body.room;
+  }
+}
+res.forEach((q, i) => { const u = ["uAAAAAAAAAAA", "uBBBBBBBBBBB", "uCCCCCCCCCCC", "uDDDDDDDDDDD"][i]; if (q.body.status === "matched") roomOf[u] = q.body.room; });
+check(Object.keys(roomOf).length === 4, "all four ranked players matched");
+check(roomOf.uAAAAAAAAAAA === roomOf.uBBBBBBBBBBB && roomOf.uCCCCCCCCCCC === roomOf.uDDDDDDDDDDD && roomOf.uAAAAAAAAAAA !== roomOf.uCCCCCCCCCCC,
+  "paired by rating: copper with copper, diamond with diamond");
+check(!root.queue || !root.queue.ranked, "queue empty after matching");
+
+// Far apart players only match after waiting
+root.users.uEEEEEEEEEEE.public.r = 0;
+root.users.uFFFFFFFFFFF.public.r = 300;
+await call("uEEEEEEEEEEE", "/queue", { mode: "ranked" });
+let q = await call("uFFFFFFFFFFF", "/queue", { mode: "ranked" });
+check(q.body.status === "waiting", "300 points apart: not matched straight away");
+for (const k of Object.keys(root.queue.ranked)) root.queue.ranked[k].since -= 30000; // pretend 30 s passed
+q = await call("uFFFFFFFFFFF", "/queue", { mode: "ranked" });
+check(q.body.status === "matched", "window widens after waiting");
+roomOf.uFFFFFFFFFFF = q.body.room;
+await call("uEEEEEEEEEEE", "/queue", { mode: "ranked" });
+
+// ---------------------------------------------------------------- results
+const roomId = roomOf.uCCCCCCCCCCC;
+const room = root.rooms[roomId];
+const seatC = room.p0.uid === "uCCCCCCCCCCC" ? 0 : 1;
+const rep = { winner: seatC, reason: "normal", mismatch: 0, stats: [] };
+rep.stats[seatC] = { pots: 7, bank: 1, combo: 1, fouls: 0, left: 0 };
+rep.stats[1 - seatC] = { pots: 2, bank: 0, combo: 0, fouls: 2, left: 5 };
+r = await call("uCCCCCCCCCCC", "/result", { room: roomId, report: rep });
+check(r.body.status === "pending", "one report alone waits for the other");
+r = await call("uZZZZZZZZZZZ", "/result", { room: roomId, report: rep });
+check(r.status === 403, "outsider can't report");
+r = await call("uDDDDDDDDDDD", "/result", { room: roomId, report: rep });
+check(r.body.status === "done", "matching reports are accepted");
+const pc = root.users.uCCCCCCCCCCC.public, pd = root.users.uDDDDDDDDDDD.public;
+check(pc.r > 420 && pd.r < 410 && pc.rw === 1 && pd.rg === 1 && pd.rw === 0, `scores applied (C ${pc.r}, D ${pd.r})`);
+check(root.ranks.uCCCCCCCCCCC.r === pc.r, "leaderboard entry updated");
+r = await call("uDDDDDDDDDDD", "/result", { room: roomId, report: rep });
+check(root.users.uCCCCCCCCCCC.public.rg === 1, "re-sending a result doesn't count twice");
+
+// Disagreeing reports are voided and flagged
+const room2 = roomOf.uAAAAAAAAAAA, rm2 = root.rooms[room2];
+const seatA = rm2.p0.uid === "uAAAAAAAAAAA" ? 0 : 1;
+const s0 = [{ pots: 7, bank: 0, combo: 0, fouls: 0, left: 0 }, { pots: 7, bank: 0, combo: 0, fouls: 0, left: 0 }];
+await call("uAAAAAAAAAAA", "/result", { room: room2, report: { winner: seatA, stats: s0 } });
+r = await call("uBBBBBBBBBBB", "/result", { room: room2, report: { winner: 1 - seatA, stats: s0 } });
+check(r.body.status === "void" && root.flags[room2] && !root.users.uAAAAAAAAAAA.public.rg, "conflicting reports are voided and flagged");
+
+// Forfeit needs the leaver's own flag
+const room3 = roomOf.uFFFFFFFFFFF || Object.keys(root.rooms).find((k) => k !== roomId && k !== room2);
+const rm3 = root.rooms[room3];
+const seatF = rm3.p0.uid === "uFFFFFFFFFFF" ? 0 : 1;
+r = await call("uFFFFFFFFFFF", "/result", { room: room3, report: { winner: seatF, reason: "left", stats: s0 } });
+check(r.body.status === "pending", "claiming opponent left without proof stays pending");
+rm3.left = { uEEEEEEEEEEE: true };
+r = await call("uFFFFFFFFFFF", "/result", { room: room3, report: { winner: seatF, reason: "left", stats: s0 } });
+check(r.body.status === "done" && root.users.uFFFFFFFFFFF.public.rw === 1, "forfeit accepted once the leaver's flag is there");
+
+// ---------------------------------------------------------------- reports
+for (const u of ["uBBBBBBBBBBB", "uCCCCCCCCCCC"]) await call(u, "/report", { target: "uAAAAAAAAAAA", reason: "name" });
+check(root.users.uAAAAAAAAAAA.public.name === "阿明二号", "two name reports: no action yet");
+r = await call("uDDDDDDDDDDD", "/report", { target: "uAAAAAAAAAAA", reason: "name" });
+check(r.body.action === "name_reset" && root.users.uAAAAAAAAAAA.public.name === "玩家100001", "three name reports reset the name");
+await call("uDDDDDDDDDDD", "/report", { target: "uAAAAAAAAAAA", reason: "name" });
+await call("uDDDDDDDDDDD", "/report", { target: "uAAAAAAAAAAA", reason: "name" });
+check(Object.keys(root.reports.uAAAAAAAAAAA).length === 3, "one reporter counts once");
+for (const u of ["uBBBBBBBBBBB", "uCCCCCCCCCCC", "uDDDDDDDDDDD"]) await call(u, "/report", { target: "uEEEEEEEEEEE", reason: "chat", text: "..." });
+check(root.users.uEEEEEEEEEEE.mod.mutedUntil > clock, "three chat reports mute for 24h");
+for (const u of ["uBBBBBBBBBBB", "uCCCCCCCCCCC", "uDDDDDDDDDDD", "uFFFFFFFFFFF"]) await call(u, "/report", { target: "uEEEEEEEEEEE", reason: "cheat" });
+check(!root.users.uEEEEEEEEEEE.mod.banned, "cheat reports wait for admin review");
+
+// ---------------------------------------------------------------- admin
+const adminCall = async (body) => (await handle(new Request("https://w.example/admin", { method: "POST", body: JSON.stringify(body) }), env, fakeFetch)).json();
+check((await adminCall({ key: "nope", action: "list" })).error, "admin needs the key");
+const list = await adminCall({ key: "adm", action: "list" });
+check(list.players.length === 2 && Object.keys(list.flags).length === 1, "admin lists reported players and flags");
+await adminCall({ key: "adm", action: "ban", target: "uEEEEEEEEEEE" });
+r = await call("uEEEEEEEEEEE", "/queue", { mode: "casual" });
+check(r.status === 403, "banned player can't queue");
+
+console.log(failures ? `\n${failures} FAILED` : "\nall server tests passed");
+process.exit(failures ? 1 : 0);

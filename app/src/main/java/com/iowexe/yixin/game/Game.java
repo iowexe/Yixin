@@ -24,6 +24,24 @@ public final class Game {
     public boolean lastShotFoul;
     /** How each player is called in messages: [0] is you. */
     public String[] names = {"你", "AI"};
+    /** Last shot by the shooter: own balls potted, bank pots, combo (2+), foul. */
+    public final int[] lastShot = new int[4];
+
+    private void recordShot(int shooter) {
+        int grp = group[shooter];
+        int pots = 0, bank = 0;
+        for (int k = 0; k < w.pocketCount; k++) {
+            int id = w.pocketOrder[k];
+            if (id == 0 || id == 8) continue;
+            if (grp != 0 && Table.groupOf(id) != grp) continue;
+            pots++;
+            if (w.banked[id]) bank++;
+        }
+        lastShot[0] = pots;
+        lastShot[1] = bank;
+        lastShot[2] = pots >= 2 ? 1 : 0;
+        lastShot[3] = lastShotFoul ? 1 : 0;
+    }
 
     private boolean shotTargetEight;
     private int shotGroup;
@@ -171,6 +189,7 @@ public final class Game {
             } else {
                 boolean win = shotTargetEight && foul == null && eightPocket == calledPocket;
                 winner = win ? cur : opp;
+                recordShot(cur);
                 if (win) message = who + "打进 8 号球，获胜！";
                 else if (!shotTargetEight) message = who + "提前打进了 8 号球";
                 else if (foul != null) message = who + "打进 8 号球时犯规（" + foul + "）";
@@ -212,6 +231,7 @@ public final class Game {
             message = (assigned != null ? assigned + "。" : "") + "轮到" + names[opp];
         }
         breakShot = false;
+        recordShot(cur);
         w.resetEvents();
     }
 
@@ -228,6 +248,17 @@ public final class Game {
         w.y[8] = H / 2;
     }
 
+    /** Solo mode: hand the table to the other player so the shooter is always player 0. */
+    public void swapSides() {
+        int g = group[0];
+        group[0] = group[1];
+        group[1] = g;
+        String n = names[0];
+        names = new String[]{names[1], n};
+        current = 1 - current;
+        if (winner >= 0) winner = 1 - winner;
+    }
+
     /** The shooter ran out of time: a foul, and the opponent gets ball in hand. */
     public void timeoutFoul() {
         int opp = 1 - current;
@@ -236,6 +267,8 @@ public final class Game {
         ballInHand = true;
         kitchen = breakShot;
         lastShotFoul = true;
+        lastShot[0] = lastShot[1] = lastShot[2] = 0;
+        lastShot[3] = 1;
         if (!w.on[0]) placeCueNear(HEAD_X, H / 2);
         message = who + "超时，" + names[opp] + "获得自由球";
         w.resetEvents();

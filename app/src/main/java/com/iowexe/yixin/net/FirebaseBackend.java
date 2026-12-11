@@ -104,6 +104,43 @@ public final class FirebaseBackend implements Backend {
     }
 
     @Override
+    public Object query(String path, String params) throws IOException {
+        return Json.parse(request("GET", url(path) + "&" + params, null, null, null, null));
+    }
+
+    @Override
+    public String idToken() throws IOException {
+        return token();
+    }
+
+    /** POST JSON to any HTTPS endpoint with our ID token; returns the parsed reply. */
+    public Object postJson(String endpoint, Object body) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(endpoint).openConnection();
+        try {
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(10_000);
+            c.setReadTimeout(20_000);
+            c.setRequestProperty("Authorization", "Bearer " + token());
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setDoOutput(true);
+            byte[] b = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(b.length);
+            try (OutputStream os = c.getOutputStream()) { os.write(b); }
+            int code = c.getResponseCode();
+            InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+            String text = in == null ? "" : readAll(in);
+            Object v = Json.parse(text);
+            if (code >= 400) {
+                Map<String, Object> m = Json.obj(v);
+                throw new HttpError(code, m != null && m.get("error") != null ? Json.str(m.get("error")) : text);
+            }
+            return v;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    @Override
     public Tagged getTagged(String path) throws IOException {
         String[] etag = new String[1];
         String body = request("GET", url(path), null, null, null, etag);
@@ -134,8 +171,8 @@ public final class FirebaseBackend implements Backend {
         request("DELETE", url(path), null, null, null, null);
     }
 
-    static final class HttpError extends IOException {
-        final int code;
+    public static final class HttpError extends IOException {
+        public final int code;
         HttpError(int code, String msg) { super("HTTP " + code + ": " + msg); this.code = code; }
     }
 

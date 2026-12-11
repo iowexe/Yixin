@@ -1,0 +1,425 @@
+// Yixin pool server: the only place that changes ranking scores, stats and moderation state.
+// Runs on Cloudflare Workers. Data lives in the Firebase Realtime Database; this Worker writes
+// to it with the database secret, which the database rules give to nobody else.
+
+export const PROJECT = "ball-91e2a";
+export const DB = "https://ball-91e2a-default-rtdb.asia-southeast1.firebasedatabase.app";
+
+export const TIERS = ["铜", "银", "金", "白金", "钻石", "冠军"];
+const QUEUE_STALE_MS = 15000;
+const REPORT_WINDOW_MS = 7 * 24 * 3600 * 1000;
+const AUTO_LIMIT = 3;            // distinct reporters before an automatic action
+const MUTE_MS = 24 * 3600 * 1000;
+
+// ------------------------------------------------------------------ helpers
+
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
+  status, headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*" },
+});
+
+class HttpError extends Error {
+  constructor(status, msg) { super(msg); this.status = status; }
+}
+
+export function makeDb(env, fetchImpl = fetch) {
+  const url = (path, query = "") => `${DB}/${path}.json?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}${query}`;
+  const call = async (method, path, body, headers = {}, query = "") => {
+    const r = await fetchImpl(url(path, query), {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await r.text();
+    if (r.status === 412) return { conflict: true };
+    if (r.status >= 400) throw new HttpError(502, `db ${method} ${path}: ${r.status} ${text}`);
+    return { value: text ? JSON.parse(text) : null, etag: r.headers.get("ETag") };
+  };
+  return {
+    get: async (path, query = "") => (await call("GET", path, undefined, {}, query)).value,
+    getTagged: async (path) => call("GET", path, undefined, { "X-Firebase-ETag": "true" }),
+    put: async (path, v) => { await call("PUT", path, v); },
+    putIf: async (path, v, etag) => !(await call("PUT", path, v, { "if-match": etag })).conflict,
+    patch: async (path, v) => { await call("PATCH", path, v); },
+    del: async (path) => { await call("DELETE", path); },
+  };
+}
+
+// ------------------------------------------------------------------ Firebase ID tokens
+
+let jwkCache = null, jwkExpires = 0;
+
+function b64urlToBytes(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function verifyToken(token, env, fetchImpl = fetch) {
+  if (env.TEST_MODE && token.startsWith("test:")) return token.slice(5);
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new HttpError(401, "bad token");
+  const header = JSON.parse(new TextDecoder().decode(b64urlToBytes(parts[0])));
+  const payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(parts[1])));
+  const now = Math.floor(Date.now() / 1000);
+  if (payload.aud !== PROJECT || payload.iss !== `https://securetoken.google.com/${PROJECT}`) throw new HttpError(401, "wrong project");
+  if (!(payload.exp > now - 30) || !payload.sub) throw new HttpError(401, "token expired");
+  if (!jwkCache || Date.now() > jwkExpires) {
+    const r = await fetchImpl("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
+    jwkCache = (await r.json()).keys;
+    jwkExpires = Date.now() + 3600 * 1000;
+  }
+  const jwk = jwkCache.find((k) => k.kid === header.kid);
+  if (!jwk) throw new HttpError(401, "unknown key");
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlToBytes(parts[2]),
+    new TextEncoder().encode(parts[0] + "." + parts[1]));
+  if (!ok) throw new HttpError(401, "bad signature");
+  return payload.sub;
+}
+
+// ------------------------------------------------------------------ levels and ranks
+
+/** XP needed to go from level n to n+1. */
+const xpFor = (n) => 100 + 25 * (n - 1);
+
+export function levelOf(xp) {
+  let lv = 1;
+  while (xp >= xpFor(lv)) { xp -= xpFor(lv); lv++; }
+  return lv;
+}
+
+/** Score 0-99 copper, 100-199 silver, ... 400-499 diamond, 500+ champion range. */
+export function tierOf(r) {
+  const t = Math.min(5, Math.floor(r / 100));
+  return { tier: TIERS[t], points: t < 5 ? r - t * 100 : r - 500 };
+}
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+/**
+ * Points for a finished ranked game from the agreed statistics.
+ * stats[i] = {pots, bank, combo, fouls, left} for each seat; left = own-group balls still on the table.
+ */
+export function rankDelta(winner, stats, ratings, reason) {
+  const W = winner, L = 1 - winner;
+  if (reason === "left" || reason === "dc") return { gain: 12, loss: 20 };
+  const sw = stats[W], sl = stats[L];
+  // Winner: a dominant win (loser still has many balls), bank shots and combos earn more; fouls cost.
+  const perfW = 3 * sl.left + 2 * sw.bank + 2 * sw.combo - 2 * sw.fouls + (sw.fouls === 0 ? 3 : 0);
+  let gain = clamp(12 + perfW, 8, 32);
+  // Loser: a close game and good shots soften the loss.
+  const perfL = 2 * (7 - sl.left) + 2 * sl.bank + sl.combo - 2 * sl.fouls;
+  let loss = clamp(16 - Math.round(perfL / 2), 5, 20);
+  // Beating a much higher-rated player is worth more, and losing to one costs less.
+  const diff = clamp((ratings[L] - ratings[W]) / 300, -0.5, 0.5);
+  gain = Math.round(gain * (1 + diff));
+  loss = Math.round(loss * (1 - diff));
+  return { gain: Math.max(4, gain), loss: Math.max(3, loss) };
+}
+
+// ------------------------------------------------------------------ handlers
+
+function cleanName(s) {
+  if (typeof s !== "string") return null;
+  s = s.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  const len = [...s].length;
+  if (len < 2 || len > 12) return null;
+  return s;
+}
+
+async function register(db, uid, body, now) {
+  const name = cleanName(body.name);
+  if (!name) throw new HttpError(400, "名字需要 2 到 12 个字");
+  const pub = await db.get(`users/${uid}/public`);
+  if (pub) {
+    await db.patch(`users/${uid}/public`, { name });
+    await db.patch(`ranks/${uid}`, { n: name });
+    return { ...pub, name };
+  }
+  let code = null;
+  for (let i = 0; i < 10 && code === null; i++) {
+    const t = await db.getTagged("meta/nextCode");
+    const next = (t.value || 100000) + 1;
+    if (await db.putIf("meta/nextCode", next, t.etag)) code = String(next);
+  }
+  if (code === null) throw new HttpError(503, "busy, try again");
+  const profile = { name, code, xp: 0, level: 1, r: 0, games: 0, wins: 0, rg: 0, rw: 0, cg: 0, cw: 0, created: now };
+  await db.put(`codes/${code}`, uid);
+  await db.put(`users/${uid}/public`, profile);
+  await db.put(`ranks/${uid}`, { r: 0, n: name });
+  return profile;
+}
+
+async function queue(db, uid, body, now) {
+  const mode = body.mode === "ranked" ? "ranked" : "casual";
+  const mod = (await db.get(`users/${uid}/mod`)) || {};
+  if (mod.banned) throw new HttpError(403, "账号已被封禁");
+  const pub = await db.get(`users/${uid}/public`);
+  if (!pub) throw new HttpError(400, "请先设定名字");
+
+  const m = await db.get(`users/${uid}/match`);
+  if (m && m.mode === mode && now - m.t < 60000) {
+    await db.del(`users/${uid}/match`);
+    return { status: "matched", room: m.room };
+  }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const t = await db.getTagged(`queue/${mode}`);
+    const q = t.value || {};
+    for (const k of Object.keys(q)) if (now - q[k].t > QUEUE_STALE_MS) delete q[k];
+    const since = q[uid] ? q[uid].since : now;
+    q[uid] = { r: pub.r || 0, n: pub.name, t: now, since };
+    // Closest opponent within a rating window that widens the longer you wait.
+    let best = null, bestDiff = Infinity;
+    const myWait = (now - since) / 1000;
+    for (const k of Object.keys(q)) {
+      if (k === uid) continue;
+      const theirWait = (now - q[k].since) / 1000;
+      const window = mode === "ranked" ? 60 + 10 * Math.max(myWait, theirWait) : Infinity;
+      const d = Math.abs(q[k].r - q[uid].r);
+      if (d <= window && d < bestDiff) { best = k; bestDiff = d; }
+    }
+    if (!best) {
+      if (await db.putIf(`queue/${mode}`, q, t.etag)) return { status: "waiting", wait: Math.round(myWait) };
+      continue;
+    }
+    const opp = q[best];
+    delete q[best];
+    delete q[uid];
+    if (!(await db.putIf(`queue/${mode}`, Object.keys(q).length ? q : null, t.etag))) continue;
+    const room = randomId();
+    const first = Math.random() < 0.5;
+    const p0 = first ? { uid, name: pub.name, r: pub.r || 0 } : { uid: best, name: opp.n, r: opp.r };
+    const p1 = first ? { uid: best, name: opp.n, r: opp.r } : { uid, name: pub.name, r: pub.r || 0 };
+    await db.put(`rooms/${room}`, {
+      mode, p0, p1, seed: Math.floor(Math.random() * 2147483647), breaker: Math.random() < 0.5 ? 0 : 1, created: now,
+    });
+    await db.put(`users/${best}/match`, { room, mode, t: now });
+    return { status: "matched", room };
+  }
+  throw new HttpError(503, "busy, try again");
+}
+
+async function cancel(db, uid, body) {
+  const mode = body.mode === "ranked" ? "ranked" : "casual";
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const t = await db.getTagged(`queue/${mode}`);
+    const q = t.value || {};
+    if (!q[uid]) return { ok: true };
+    delete q[uid];
+    if (await db.putIf(`queue/${mode}`, Object.keys(q).length ? q : null, t.etag)) return { ok: true };
+  }
+  return { ok: false };
+}
+
+function randomId() {
+  const c = "abcdefghijkmnpqrstuvwxyz23456789";
+  let s = "";
+  for (let i = 0; i < 12; i++) s += c[Math.floor(Math.random() * c.length)];
+  return s;
+}
+
+const statKeys = ["pots", "bank", "combo", "fouls", "left"];
+
+function sameResult(a, b) {
+  if (a.winner !== b.winner) return false;
+  for (let i = 0; i < 2; i++) for (const k of statKeys) if ((a.stats?.[i]?.[k] | 0) !== (b.stats?.[i]?.[k] | 0)) return false;
+  return true;
+}
+
+function sanitizeReport(r) {
+  const stats = [0, 1].map((i) => {
+    const s = (r.stats && r.stats[i]) || {};
+    const o = {};
+    for (const k of statKeys) o[k] = clamp(Math.round(Number(s[k]) || 0), 0, 99);
+    return o;
+  });
+  return {
+    winner: r.winner === 1 ? 1 : 0,
+    stats,
+    reason: ["normal", "left", "dc"].includes(r.reason) ? r.reason : "normal",
+    mismatch: clamp(Math.round(Number(r.mismatch) || 0), 0, 999),
+  };
+}
+
+async function result(db, uid, body, now) {
+  const roomId = String(body.room || "");
+  if (!/^[a-z0-9]{6,20}$/.test(roomId)) throw new HttpError(400, "bad room");
+  const room = await db.get(`rooms/${roomId}`);
+  if (!room) throw new HttpError(404, "no room");
+  const seat = room.p0?.uid === uid ? 0 : room.p1?.uid === uid ? 1 : -1;
+  if (seat < 0) throw new HttpError(403, "not your game");
+  if (room.done) return { status: "done", result: room.result || null };
+  const mine = sanitizeReport(body.report || {});
+  await db.put(`rooms/${roomId}/reports/p${seat}`, { ...mine, t: now });
+  const other = room.reports?.[`p${1 - seat}`];
+
+  let final = null, note = null;
+  if (other) {
+    if (sameResult(mine, other)) final = mine;
+    else note = "disputed";
+  } else if (mine.reason === "left") {
+    // Opponent pressed leave: their client marked it in the room.
+    const leaver = room[`p${1 - mine.winner}`]?.uid;
+    if (mine.winner === seat && room.left && room.left[leaver]) final = mine;
+  } else if (mine.reason === "dc") {
+    const last = room.last || {};
+    const oppLast = last[`p${1 - seat}`] || room.created;
+    if (mine.winner === seat && now - oppLast > 45000) final = mine;
+  }
+  if (!final && !note) return { status: "pending" };
+  if (mine.mismatch > 1 || (other && other.mismatch > 1)) note = "suspicious";
+  if (note) {
+    await db.put(`flags/${roomId}`, { note, t: now, p0: room.p0.uid, p1: room.p1.uid, reports: { ...room.reports, [`p${seat}`]: mine } });
+    await db.patch(`rooms/${roomId}`, { done: true, result: { void: note } });
+    return { status: "void", note };
+  }
+  const res = await apply(db, room, final, now);
+  await db.patch(`rooms/${roomId}`, { done: true, result: res });
+  return { status: "done", result: res };
+}
+
+async function apply(db, room, rep, now) {
+  const seats = [room.p0.uid, room.p1.uid];
+  const pubs = await Promise.all(seats.map((u) => db.get(`users/${u}/public`)));
+  const ratings = pubs.map((p) => (p && p.r) || 0);
+  const ranked = room.mode === "ranked";
+  const res = { mode: room.mode, winner: rep.winner, delta: [0, 0], xp: [0, 0] };
+  if (ranked) {
+    const d = rankDelta(rep.winner, rep.stats, ratings, rep.reason);
+    res.delta[rep.winner] = d.gain;
+    res.delta[1 - rep.winner] = -Math.min(d.loss, ratings[1 - rep.winner]);
+  }
+  for (let i = 0; i < 2; i++) {
+    const p = pubs[i] || {};
+    const win = i === rep.winner;
+    const xpGain = (win ? 40 : 15) + 2 * (rep.stats[i].pots | 0);
+    res.xp[i] = xpGain;
+    const xp = (p.xp || 0) + xpGain;
+    const upd = {
+      xp, level: levelOf(xp), games: (p.games || 0) + 1, wins: (p.wins || 0) + (win ? 1 : 0),
+    };
+    if (ranked) {
+      upd.r = Math.max(0, ratings[i] + res.delta[i]);
+      upd.rg = (p.rg || 0) + 1;
+      upd.rw = (p.rw || 0) + (win ? 1 : 0);
+    } else {
+      upd.cg = (p.cg || 0) + 1;
+      upd.cw = (p.cw || 0) + (win ? 1 : 0);
+    }
+    await db.patch(`users/${seats[i]}/public`, upd);
+    if (ranked) await db.patch(`ranks/${seats[i]}`, { r: upd.r });
+  }
+  return res;
+}
+
+const REASONS = { name: "不当名字", cheat: "使用第三方程序", chat: "不当聊天内容" };
+
+async function report(db, uid, body, now) {
+  const target = String(body.target || "");
+  const reason = String(body.reason || "");
+  if (!REASONS[reason] || !/^[A-Za-z0-9]{10,40}$/.test(target) || target === uid) throw new HttpError(400, "bad report");
+  const text = typeof body.text === "string" ? body.text.slice(0, 120) : "";
+  await db.put(`reports/${target}/${uid}_${reason}`, { reason, t: now, room: String(body.room || "").slice(0, 20), text });
+  const all = (await db.get(`reports/${target}`)) || {};
+  const count = Object.values(all).filter((r) => r.reason === reason && now - r.t < REPORT_WINDOW_MS && !r.handled).length;
+  let action = null;
+  if (count >= AUTO_LIMIT && reason === "name") {
+    const pub = await db.get(`users/${target}/public`);
+    if (pub) {
+      const name = "玩家" + pub.code;
+      await db.patch(`users/${target}/public`, { name });
+      await db.patch(`ranks/${target}`, { n: name });
+      action = "name_reset";
+    }
+    await markHandled(db, target, all, "name");
+  } else if (count >= AUTO_LIMIT && reason === "chat") {
+    await db.patch(`users/${target}/mod`, { mutedUntil: now + MUTE_MS });
+    action = "muted";
+    await markHandled(db, target, all, "chat");
+  }
+  return { ok: true, action };
+}
+
+async function markHandled(db, target, all, reason) {
+  const upd = {};
+  for (const [k, r] of Object.entries(all)) if (r.reason === reason && !r.handled) upd[`${k}/handled`] = true;
+  if (Object.keys(upd).length) await db.patch(`reports/${target}`, upd);
+}
+
+// ------------------------------------------------------------------ admin
+
+async function admin(db, env, body, now) {
+  if (!env.ADMIN_KEY || body.key !== env.ADMIN_KEY) throw new HttpError(403, "wrong admin key");
+  const target = String(body.target || "");
+  switch (body.action) {
+    case "list": {
+      const reports = (await db.get("reports")) || {};
+      const flags = (await db.get("flags")) || {};
+      const out = [];
+      for (const [uid, rs] of Object.entries(reports)) {
+        const pub = (await db.get(`users/${uid}/public`)) || {};
+        const mod = (await db.get(`users/${uid}/mod`)) || {};
+        out.push({ uid, name: pub.name, code: pub.code, r: pub.r, mod, reports: rs });
+      }
+      return { players: out, flags };
+    }
+    case "ban": await db.patch(`users/${target}/mod`, { banned: true }); return { ok: true };
+    case "unban": await db.patch(`users/${target}/mod`, { banned: false }); return { ok: true };
+    case "mute": await db.patch(`users/${target}/mod`, { mutedUntil: now + MUTE_MS }); return { ok: true };
+    case "unmute": await db.patch(`users/${target}/mod`, { mutedUntil: 0 }); return { ok: true };
+    case "resetName": {
+      const pub = await db.get(`users/${target}/public`);
+      if (!pub) return { ok: false };
+      await db.patch(`users/${target}/public`, { name: "玩家" + pub.code });
+      await db.patch(`ranks/${target}`, { n: "玩家" + pub.code });
+      return { ok: true };
+    }
+    case "resetScore": {
+      await db.patch(`users/${target}/public`, { r: 0 });
+      await db.patch(`ranks/${target}`, { r: 0 });
+      return { ok: true };
+    }
+    case "clearReports": await db.del(`reports/${target}`); return { ok: true };
+    case "clearFlag": await db.del(`flags/${String(body.room || "")}`); return { ok: true };
+    default: throw new HttpError(400, "unknown action");
+  }
+}
+
+import { ADMIN_HTML } from "./admin.js";
+
+// ------------------------------------------------------------------ entry
+
+export async function handle(req, env, fetchImpl = fetch) {
+  const url = new URL(req.url);
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: {
+      "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type",
+      "access-control-allow-methods": "POST, GET, OPTIONS" } });
+  }
+  try {
+    if (req.method === "GET" && url.pathname === "/admin") {
+      return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    if (req.method === "GET" && url.pathname === "/") return json({ ok: true, service: "yixin" });
+    if (req.method !== "POST") throw new HttpError(405, "POST only");
+    const body = await req.json().catch(() => ({}));
+    const db = makeDb(env, fetchImpl);
+    const now = Date.now();
+    if (url.pathname === "/admin") return json(await admin(db, env, body, now));
+    const auth = req.headers.get("authorization") || "";
+    const uid = await verifyToken(auth.replace(/^Bearer\s+/i, ""), env, fetchImpl);
+    switch (url.pathname) {
+      case "/register": return json(await register(db, uid, body, now));
+      case "/queue": return json(await queue(db, uid, body, now));
+      case "/cancel": return json(await cancel(db, uid, body));
+      case "/result": return json(await result(db, uid, body, now));
+      case "/report": return json(await report(db, uid, body, now));
+      default: throw new HttpError(404, "not found");
+    }
+  } catch (e) {
+    return json({ error: e.message }, e.status || 500);
+  }
+}
+
+export default { fetch: (req, env) => handle(req, env) };
