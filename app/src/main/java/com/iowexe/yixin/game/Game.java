@@ -22,6 +22,8 @@ public final class Game {
     public int winner = -1;
     public String message = "";
     public boolean lastShotFoul;
+    /** How each player is called in messages: [0] is you. */
+    public String[] names = {"你", "AI"};
 
     private boolean shotTargetEight;
     private int shotGroup;
@@ -38,6 +40,7 @@ public final class Game {
         g.winner = winner;
         g.message = message;
         g.lastShotFoul = lastShotFoul;
+        g.names = names;
         g.shotTargetEight = shotTargetEight;
         g.shotGroup = shotGroup;
         return g;
@@ -52,7 +55,7 @@ public final class Game {
         kitchen = true;
         winner = -1;
         lastShotFoul = false;
-        message = (breaker == 0 ? "你" : "AI") + "开球";
+        message = names[breaker] + "开球";
 
         // Rack: 8 in the middle, one solid and one stripe in the back corners.
         List<Integer> solids = new ArrayList<>(), stripes = new ArrayList<>();
@@ -141,7 +144,7 @@ public final class Game {
     /** Applies the rules once all balls have stopped. calledPocket is the pocket called for the 8. */
     public void endShot(int calledPocket) {
         int cur = current, opp = 1 - cur;
-        String who = cur == 0 ? "你" : "AI";
+        String who = names[cur];
         boolean scratch = !w.on[0];
         boolean eightIn = false;
         int eightPocket = -1;
@@ -201,12 +204,12 @@ public final class Game {
             current = opp;
             ballInHand = true;
             kitchen = false;
-            message = who + "犯规：" + foul + "，" + (opp == 0 ? "你" : "AI") + "获得自由球";
+            message = who + "犯规：" + foul + "，" + names[opp] + "获得自由球";
         } else if (cont) {
             message = assigned != null ? assigned + "，继续击球" : who + "继续击球";
         } else {
             current = opp;
-            message = (assigned != null ? assigned + "。" : "") + "轮到" + (opp == 0 ? "你" : "AI");
+            message = (assigned != null ? assigned + "。" : "") + "轮到" + names[opp];
         }
         breakShot = false;
         w.resetEvents();
@@ -225,13 +228,26 @@ public final class Game {
         w.y[8] = H / 2;
     }
 
+    /** The shooter ran out of time: a foul, and the opponent gets ball in hand. */
+    public void timeoutFoul() {
+        int opp = 1 - current;
+        String who = names[current];
+        current = opp;
+        ballInHand = true;
+        kitchen = breakShot;
+        lastShotFoul = true;
+        if (!w.on[0]) placeCueNear(HEAD_X, H / 2);
+        message = who + "超时，" + names[opp] + "获得自由球";
+        w.resetEvents();
+    }
+
     public void placeCueNear(double px, double py) {
         w.on[0] = true;
         w.vx[0] = w.vy[0] = 0;
         for (int r = 0; r < 4000; r += 10) {
             for (int a = 0; a < 16; a++) {
-                double tx = px + Math.cos(a * Math.PI / 8) * r;
-                double ty = py + Math.sin(a * Math.PI / 8) * r;
+                double tx = px + StrictMath.cos(a * Math.PI / 8) * r;
+                double ty = py + StrictMath.sin(a * Math.PI / 8) * r;
                 if (tx >= R && tx <= W - R && ty >= R && ty <= H - R && !w.overlapsAny(tx, ty, 0)) {
                     w.x[0] = tx;
                     w.y[0] = ty;

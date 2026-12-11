@@ -84,8 +84,9 @@ public final class World {
     public void shoot(double angle, double power, double spinX, double spinY) {
         resetEvents();
         double v = Math.max(0, Math.min(1, power)) * MAX_SPEED;
-        vx[0] = Math.cos(angle) * v;
-        vy[0] = Math.sin(angle) * v;
+        // StrictMath gives bit-identical results on every phone, so both players simulate the same shot.
+        vx[0] = StrictMath.cos(angle) * v;
+        vy[0] = StrictMath.sin(angle) * v;
         double f = spinY >= 0 ? 1 + 1.4 * spinY : 1 + 2.8 * spinY;
         wx = vx[0] * f;
         wy = vy[0] * f;

@@ -29,12 +29,21 @@ import com.iowexe.yixin.game.Optimizer;
 import com.iowexe.yixin.game.Predictor;
 import com.iowexe.yixin.game.Table;
 import com.iowexe.yixin.game.World;
+import com.iowexe.yixin.net.FirebaseBackend;
+import com.iowexe.yixin.net.GameSync;
+import com.iowexe.yixin.net.Json;
+import com.iowexe.yixin.net.NetConfig;
+import com.iowexe.yixin.net.OnlineSession;
+
+import java.util.HashMap;
+import java.util.Map;
 
 import java.util.Random;
 
 public class GameView extends View {
     private static final int MENU = 0, PLAY = 1;
-    private static final int IDLE = 0, MOVING = 1, AI_THINK = 2, AI_ANIM = 3, OVER = 4;
+    private static final int IDLE = 0, MOVING = 1, AI_THINK = 2, AI_ANIM = 3, OVER = 4, REMOTE = 5, SYNC = 6;
+    private static final double SHOT_CLOCK = 30, REMOTE_GRACE = 25;
     private static final int T_NONE = 0, T_AIM = 1, T_POWER = 2, T_FINE = 3, T_PLACE = 4, T_SPIN = 5, T_SPIN_TAP = 6, T_SPIN_OPENING = 7;
     private static final double RAIL = 105;
 
@@ -73,6 +82,17 @@ public class GameView extends View {
 
     private final BallRenderer balls = new BallRenderer();
     private final Predictor pred = new Predictor();
+
+    // Online play
+    private OnlineSession online;
+    private boolean onlineGame, searching, leaveConfirm, remoteShot;
+    private String searchStatus = "", oppName = "对手";
+    private int moveCount;
+    private long turnStart;
+    private final Map<Integer, Map<String, Object>> pendingMoves = new HashMap<>();
+    private final Map<Integer, Map<String, Object>> pendingStates = new HashMap<>();
+    private final RectF onlineBtn = new RectF(), cancelSearchBtn = new RectF();
+    private final RectF leaveYes = new RectF(), leaveNo = new RectF();
     private long version;
     private Bitmap tableBmp;
     private boolean cheatOpen, cheatTraj, cheatPocket, cheatAi, autoAiming;
@@ -126,6 +146,15 @@ public class GameView extends View {
 
     /** Back button: from a game go to the menu. Returns false when the app should close. */
     public boolean onBack() {
+        if (searching) {
+            cancelSearch();
+            return true;
+        }
+        if (screen == PLAY && onlineGame && phase != OVER) {
+            leaveConfirm = !leaveConfirm;
+            invalidate();
+            return true;
+        }
         if (screen == PLAY) {
             screen = MENU;
             invalidate();
@@ -137,9 +166,18 @@ public class GameView extends View {
     // ---------------------------------------------------------------- game flow
 
     private void newGame() {
+        endOnline(false);
+        startGame(breaker, rnd, new String[]{"你", "AI"});
+        if (game.current == 1) startAi();
+        else if (cheatAuto) startAuto();
+        invalidate();
+    }
+
+    private void startGame(int breakerLocal, Random rackRnd, String[] names) {
         gen++;
         game = new Game();
-        game.newRack(breaker, rnd);
+        game.names = names;
+        game.newRack(breakerLocal, rackRnd);
         balls.reset(game.w, rnd);
         version++;
         cheatOpen = false;
@@ -153,17 +191,217 @@ public class GameView extends View {
         screen = PLAY;
         lastValidX = game.w.x[0];
         lastValidY = game.w.y[0];
-        if (game.current == 1) startAi();
-        else if (cheatAuto) startAuto();
-        invalidate();
+        leaveConfirm = false;
+        turnStart = System.nanoTime();
     }
 
     private boolean gameInProgress() {
         return game != null && phase != OVER;
     }
 
+    // ---------------------------------------------------------------- online
+
+    private void startSearch() {
+        if (!NetConfig.configured()) {
+            searchStatus = "在线服务器还没设置好";
+            searching = true;
+            online = null;
+            invalidate();
+            return;
+        }
+        endOnline(false);
+        searching = true;
+        searchStatus = "正在连接服务器…";
+        FirebaseBackend backend = new FirebaseBackend(NetConfig.API_KEY, NetConfig.DATABASE_URL,
+                new FirebaseBackend.Store() {
+                    @Override public String load() { return prefs.getString("fbRefresh", null); }
+                    @Override public void save(String t) { prefs.edit().putString("fbRefresh", t).apply(); }
+                });
+        final OnlineSession[] holder = new OnlineSession[1];
+        holder[0] = new OnlineSession(backend, new OnlineSession.Listener() {
+            @Override public void onStatus(String t) { post(() -> { if (online == holder[0]) { searchStatus = t; invalidate(); } }); }
+            @Override public void onMatched(int me, long seed, int br, String opp) {
+                post(() -> { if (online == holder[0]) onMatched(me, seed, br, opp); });
+            }
+            @Override public void onMove(int n, Map<String, Object> m) {
+                post(() -> { if (online == holder[0]) { pendingMoves.put(n, m); pumpRemote(); } });
+            }
+            @Override public void onState(int n, Map<String, Object> st) {
+                post(() -> { if (online == holder[0]) { pendingStates.put(n, st); pumpRemote(); } });
+            }
+            @Override public void onAim(double a, double x, double y) {
+                post(() -> { if (online == holder[0]) remoteAim(a, x, y); });
+            }
+            @Override public void onOpponentLeft() {
+                post(() -> { if (online == holder[0]) winByDefault("对手离开了对局，你获胜"); });
+            }
+            @Override public void onError(String t) {
+                post(() -> {
+                    if (online != holder[0]) return;
+                    if (searching) searchStatus = t;
+                    else game.message = t;
+                    invalidate();
+                });
+            }
+        });
+        online = holder[0];
+        online.search();
+        invalidate();
+    }
+
+    private void cancelSearch() {
+        searching = false;
+        if (online != null && !online.matched()) {
+            online.cancelSearch();
+            online.close(false);
+            online = null;
+        }
+        invalidate();
+    }
+
+    /** Stops any online session. forfeit tells the opponent we left. */
+    private void endOnline(boolean forfeit) {
+        if (online != null) online.close(forfeit);
+        online = null;
+        onlineGame = false;
+        pendingMoves.clear();
+        pendingStates.clear();
+    }
+
+    private void onMatched(int me, long seed, int breakerShared, String opp) {
+        searching = false;
+        oppName = opp;
+        int breakerLocal = breakerShared == me ? 0 : 1;
+        startGame(breakerLocal, new Random(seed), new String[]{"你", oppName});
+        onlineGame = true;
+        cheatOpen = false;
+        moveCount = 0;
+        pendingMoves.clear();
+        pendingStates.clear();
+        game.message = "配对成功！对手：" + oppName + "，" + game.message;
+        phase = game.current == 0 ? IDLE : REMOTE;
+        turnStart = System.nanoTime();
+        invalidate();
+    }
+
+    private int myShared() {
+        return online != null ? online.me() : 0;
+    }
+
+    /** Handles the opponent's next move, or adopts their table state, whichever is due. */
+    private void pumpRemote() {
+        if (!onlineGame || game == null || game.winner >= 0) return;
+        if (phase == REMOTE && pendingMoves.containsKey(moveCount)) {
+            Map<String, Object> m = pendingMoves.remove(moveCount);
+            if (Json.bool(m.get("timeout"))) {
+                game.timeoutFoul();
+                phase = SYNC;
+                pumpRemote();
+            } else {
+                AI.Shot s = new AI.Shot();
+                s.angle = Json.num(m.get("a"), 0);
+                s.power = Json.num(m.get("p"), 0.5);
+                s.spinX = Json.num(m.get("sx"), 0);
+                s.spinY = Json.num(m.get("sy"), 0);
+                s.called = (int) Json.num(m.get("call"), -1);
+                double cx = Json.num(m.get("cx"), -1), cy = Json.num(m.get("cy"), -1);
+                if (cx >= 0) { game.w.x[0] = cx; game.w.y[0] = cy; game.w.on[0] = true; }
+                aiShot = s;
+                aiFrom = aim;
+                aiStart = System.nanoTime();
+                remoteShot = true;
+                phase = AI_ANIM;
+            }
+        } else if (phase == SYNC && pendingStates.containsKey(moveCount)) {
+            GameSync.apply(game, pendingStates.remove(moveCount), myShared());
+            for (int i = 0; i < World.N; i++) prevOn[i] = game.w.on[i];
+            moveCount++;
+            nextOnlineTurn();
+        }
+        invalidate();
+    }
+
+    private void nextOnlineTurn() {
+        version++;
+        calledManual = false;
+        remoteShot = false;
+        if (game.winner >= 0) {
+            phase = OVER;
+            endOnline(false);
+            return;
+        }
+        phase = game.current == 0 ? IDLE : REMOTE;
+        turnStart = System.nanoTime();
+        lastValidX = game.w.x[0];
+        lastValidY = game.w.y[0];
+        pumpRemote();
+    }
+
+    private void remoteAim(double a, double x, double y) {
+        if (phase != REMOTE || game == null) return;
+        aim = a;
+        if (game.ballInHand && x >= 0 && game.validCuePlacement(x, y)) {
+            game.w.x[0] = x;
+            game.w.y[0] = y;
+        }
+        invalidate();
+    }
+
+    private void sendAim() {
+        if (onlineGame && online != null && phase == IDLE && game.current == 0) {
+            online.sendAim(aim, game.w.x[0], game.w.y[0]);
+        }
+    }
+
+    private void winByDefault(String why) {
+        if (game == null || game.winner >= 0 || !onlineGame) return;
+        game.winner = 0;
+        game.message = why;
+        phase = OVER;
+        endOnline(false);
+        invalidate();
+    }
+
+    private void forfeit() {
+        if (game != null && game.winner < 0) {
+            game.winner = 1;
+            game.message = "你离开了对局";
+            phase = OVER;
+        }
+        endOnline(true);
+        leaveConfirm = false;
+        screen = MENU;
+        invalidate();
+    }
+
+    /** The 30-second shot clock for online games. */
+    private void checkShotClock() {
+        if (!onlineGame || game == null || game.winner >= 0) return;
+        double t = (System.nanoTime() - turnStart) / 1e9;
+        if (phase == IDLE && game.current == 0 && t > SHOT_CLOCK) {
+            touchMode = T_NONE;
+            spinOpen = false;
+            power = 0;
+            online.sendMove(moveCount, GameSync.timeoutMove());
+            game.timeoutFoul();
+            online.sendState(moveCount, GameSync.state(game, myShared()));
+            moveCount++;
+            nextOnlineTurn();
+        } else if (phase == REMOTE && t > SHOT_CLOCK + REMOTE_GRACE) {
+            winByDefault("对手长时间没有反应，判定你获胜");
+        }
+    }
+
+    private double shotClockLeft() {
+        return Math.max(0, SHOT_CLOCK - (System.nanoTime() - turnStart) / 1e9);
+    }
+
     private void shoot() {
         shotCalled = game.targetIsEight(0) ? currentCall() : -1;
+        if (onlineGame && online != null) {
+            online.sendMove(moveCount, GameSync.move(aim, power, spinX, spinY,
+                    game.w.x[0], game.w.y[0], shotCalled));
+        }
         game.beginShot(aim, power, spinX, spinY);
         suggestPower = -1;
         spinX = spinY = 0;
@@ -174,6 +412,18 @@ public class GameView extends View {
     }
 
     private void afterShot() {
+        if (onlineGame) {
+            if (remoteShot) {
+                // Their shot finished here: wait for their table state, then carry on.
+                phase = SYNC;
+                pumpRemote();
+            } else {
+                if (online != null) online.sendState(moveCount, GameSync.state(game, myShared()));
+                moveCount++;
+                nextOnlineTurn();
+            }
+            return;
+        }
         version++;
         if (game.winner >= 0) {
             phase = OVER;
@@ -272,6 +522,7 @@ public class GameView extends View {
         lastNs = now;
         if (dt > 0.1) dt = 0.1;
         if (screen != PLAY || game == null) return;
+        checkShotClock();
 
         if (phase == MOVING) {
             acc += dt;
@@ -290,6 +541,7 @@ public class GameView extends View {
             }
         } else if (phase == AI_ANIM && aiShot != null) {
             double t = (now - aiStart) / 1e9;
+            if (remoteShot) t *= 2.5;   // they already aimed live: just play the stroke
             double diff = aiShot.angle - aiFrom;
             while (diff > Math.PI) diff -= 2 * Math.PI;
             while (diff < -Math.PI) diff += 2 * Math.PI;
@@ -369,15 +621,19 @@ public class GameView extends View {
             drawBanner(c);
             if (spinOpen) drawSpinPicker(c);
             if (cheatOpen) drawCheatMenu(c);
+            if (leaveConfirm) drawLeaveConfirm(c);
             if (phase == OVER) drawOver(c);
         }
+        if (searching) drawSearching(c);
         if (needsFrame()) postInvalidateOnAnimation();
+        else if (searching) postInvalidateDelayed(300);
     }
 
     /** Only keep redrawing while something is animating; otherwise redraw on touch. */
     private boolean needsFrame() {
         if (screen != PLAY || game == null) return false;
         if (phase == MOVING || phase == AI_ANIM || phase == AI_THINK) return true;
+        if (onlineGame && (phase == IDLE || phase == REMOTE || phase == SYNC)) return true;
         for (int i = 0; i < World.N; i++) if (dropAt[i] != 0) return true;
         return (System.nanoTime() - messageAt) / 1e9 < 3.6;
     }
@@ -404,11 +660,13 @@ public class GameView extends View {
             button(c, r, AI.LEVEL_NAMES[i], sel ? 0xFF2E7D4F : 0xFF2A2F3A, sel ? 0xFF6FE39B : 0xFF444B5A);
         }
 
-        float sw = vw * 0.24f, sh = vh * 0.13f, sy = vh * 0.72f;
+        float sw = vw * 0.24f, sh = vh * 0.12f, sy = vh * 0.66f;
+        onlineBtn.set(cx - sw / 2, vh * 0.82f, cx + sw / 2, vh * 0.82f + sh);
+        button(c, onlineBtn, "在线配对（真人）", 0xFF2A4A7A, 0xFF70A0E0);
         if (gameInProgress()) {
             continueBtn.set(cx - sw - gap, sy, cx - gap, sy + sh);
             startBtn.set(cx + gap, sy, cx + gap + sw, sy + sh);
-            button(c, continueBtn, "继续游戏", 0xFF2E7D4F, 0xFF6FE39B);
+            button(c, continueBtn, onlineGame ? "回到对局" : "继续游戏", 0xFF2E7D4F, 0xFF6FE39B);
             button(c, startBtn, "新游戏", 0xFF2A2F3A, 0xFF444B5A);
         } else {
             continueBtn.setEmpty();
@@ -664,7 +922,7 @@ public class GameView extends View {
     private boolean guidesVisible() {
         if (game.winner >= 0 || !game.w.on[0]) return false;
         if (phase == IDLE && game.current == 0 && touchMode != T_PLACE) return true;
-        return phase == AI_ANIM;
+        return phase == AI_ANIM || phase == REMOTE;
     }
 
     private void drawGuides(Canvas c) {
@@ -702,7 +960,7 @@ public class GameView extends View {
 
     private void drawCue(Canvas c) {
         boolean show = game.winner < 0 && game.w.on[0]
-                && ((phase == IDLE && game.current == 0 && touchMode != T_PLACE) || phase == AI_ANIM);
+                && ((phase == IDLE && game.current == 0 && touchMode != T_PLACE) || phase == AI_ANIM || phase == REMOTE);
         if (!show) return;
         double dx = Math.cos(aim), dy = Math.sin(aim);
         double start = R + 10 + power * 260;
@@ -739,11 +997,18 @@ public class GameView extends View {
         button(c, menuBtn, "菜单", 0xFF2A2F3A, 0xFF444B5A);
         float pw = vw * 0.32f;
         float lx = vw * 0.5f - pw - vw * 0.06f, rx = vw * 0.5f + vw * 0.06f;
-        cheatBtn.set(vw * 0.5f - vw * 0.05f, hud * 0.18f, vw * 0.5f + vw * 0.05f, hud * 0.82f);
-        boolean anyCheat = cheatTraj || cheatPocket || cheatAi || cheatAuto;
-        button(c, cheatBtn, "作弊", anyCheat ? 0xFF6A3A12 : 0xFF2A2F3A, anyCheat ? 0xFFFFB74D : 0xFF444B5A);
+        if (onlineGame) {
+            cheatBtn.setEmpty();
+            text.setColor(0xFF70A0E0);
+            text.setTextSize(hud * 0.26f);
+            c.drawText("在线", vw / 2f, hud * 0.6f, text);
+        } else {
+            cheatBtn.set(vw * 0.5f - vw * 0.05f, hud * 0.18f, vw * 0.5f + vw * 0.05f, hud * 0.82f);
+            boolean anyCheat = cheatTraj || cheatPocket || cheatAi || cheatAuto;
+            button(c, cheatBtn, "作弊", anyCheat ? 0xFF6A3A12 : 0xFF2A2F3A, anyCheat ? 0xFFFFB74D : 0xFF444B5A);
+        }
         playerPanel(c, 0, lx, pw, "你");
-        playerPanel(c, 1, rx, pw, "AI · " + AI.LEVEL_NAMES[level - 1]);
+        playerPanel(c, 1, rx, pw, onlineGame || game.names[1].startsWith("玩家") ? game.names[1] : "AI · " + AI.LEVEL_NAMES[level - 1]);
     }
 
     private void playerPanel(Canvas c, int p, float x, float w, String name) {
@@ -784,6 +1049,23 @@ public class GameView extends View {
                 drawBall(c, id, bx, by, mr, false);
                 bx += mr * 2.3f;
             }
+        }
+        if (onlineGame && game.current == p && game.winner < 0 && (phase == IDLE || phase == REMOTE)) {
+            double left = shotClockLeft();
+            text.setColor(left < 8 ? 0xFFFF5252 : 0xFFFFD54F);
+            text.setTextSize(r.height() * 0.4f);
+            text.setTextAlign(Paint.Align.RIGHT);
+            c.drawText(String.valueOf((int) Math.ceil(left)), r.right - r.height() * 0.3f, r.centerY() + text.getTextSize() * 0.35f, text);
+            text.setTextAlign(Paint.Align.CENTER);
+            fill.setColor(left < 8 ? 0xFFFF5252 : 0xFF6FE39B);
+            c.drawRect(r.left + rad, r.bottom - 3 * dp, r.left + rad + (r.width() - 2 * rad) * (float) (left / SHOT_CLOCK), r.bottom, fill);
+        }
+        if (game.current == p && phase == SYNC) {
+            text.setColor(0xFF9AA3B5);
+            text.setTextSize(r.height() * 0.3f);
+            text.setTextAlign(Paint.Align.RIGHT);
+            c.drawText("同步中…", r.right - r.height() * 0.3f, r.centerY() + text.getTextSize() * 0.35f, text);
+            text.setTextAlign(Paint.Align.CENTER);
         }
         if (game.current == p && phase == AI_THINK) {
             text.setColor(0xFFFFD54F);
@@ -980,20 +1262,55 @@ public class GameView extends View {
         c.drawRect(0, 0, vw, vh, fill);
         text.setColor(game.winner == 0 ? 0xFF6FE39B : 0xFFFF8A80);
         text.setTextSize(vh * 0.12f);
-        c.drawText(game.winner == 0 ? "你赢了！" : "AI 获胜", vw / 2f, vh * 0.38f, text);
+        c.drawText(game.winner == 0 ? "你赢了！" : (onlineOver() ? oppName + " 获胜" : "AI 获胜"), vw / 2f, vh * 0.38f, text);
         text.setColor(Color.WHITE);
         text.setTextSize(vh * 0.045f);
         c.drawText(game.message, vw / 2f, vh * 0.5f, text);
         float bw = vw * 0.2f, bh = vh * 0.12f, gap = vw * 0.02f, y = vh * 0.62f;
         againBtn.set(vw / 2f - bw - gap, y, vw / 2f - gap, y + bh);
         overMenuBtn.set(vw / 2f + gap, y, vw / 2f + gap + bw, y + bh);
-        button(c, againBtn, "再来一局", 0xFF2E7D4F, 0xFF6FE39B);
+        button(c, againBtn, onlineOver() ? "再次配对" : "再来一局", 0xFF2E7D4F, 0xFF6FE39B);
         button(c, overMenuBtn, "返回菜单", 0xFF2A2F3A, 0xFF444B5A);
+    }
+
+    private boolean onlineOver() {
+        return game != null && game.names[1].equals(oppName) && !game.names[1].equals("AI");
+    }
+
+    private void drawSearching(Canvas c) {
+        fill.setShader(null);
+        fill.setColor(0xE0101318);
+        c.drawRect(0, 0, vw, vh, fill);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.07f);
+        c.drawText("在线配对", vw / 2f, vh * 0.32f, text);
+        text.setTextSize(vh * 0.045f);
+        text.setColor(0xFFB0B8C8);
+        int dots = (int) (System.nanoTime() / 400_000_000L % 4);
+        String st = searchStatus;
+        if (st.endsWith("…")) st = st.substring(0, st.length() - 1) + "...".substring(0, dots);
+        c.drawText(st, vw / 2f, vh * 0.47f, text);
+        cancelSearchBtn.set(vw / 2f - vw * 0.1f, vh * 0.62f, vw / 2f + vw * 0.1f, vh * 0.74f);
+        button(c, cancelSearchBtn, "取消", 0xFF2A2F3A, 0xFF444B5A);
+    }
+
+    private void drawLeaveConfirm(Canvas c) {
+        fill.setShader(null);
+        fill.setColor(0xC0000000);
+        c.drawRect(0, 0, vw, vh, fill);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.06f);
+        c.drawText("离开对局会直接判负，确定吗？", vw / 2f, vh * 0.4f, text);
+        leaveYes.set(vw / 2f - vw * 0.2f, vh * 0.52f, vw / 2f - vw * 0.02f, vh * 0.64f);
+        leaveNo.set(vw / 2f + vw * 0.02f, vh * 0.52f, vw / 2f + vw * 0.2f, vh * 0.64f);
+        button(c, leaveYes, "认输离开", 0xFF5A2A2A, 0xFFE07070);
+        button(c, leaveNo, "继续对局", 0xFF2E7D4F, 0xFF6FE39B);
     }
 
     // ---------------------------------------------------------------- cheats
 
     private void drawPrediction(Canvas c) {
+        if (onlineGame) return;
         boolean ai = phase == AI_ANIM;
         if (!cheatTraj && !cheatPocket) return;
         if (ai && game.current == 1 && !cheatAi) return;
@@ -1143,6 +1460,7 @@ public class GameView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         boolean r = handleTouch(e);
+        if (e.getActionMasked() == MotionEvent.ACTION_MOVE || e.getActionMasked() == MotionEvent.ACTION_DOWN) sendAim();
         invalidate();
         return r;
     }
@@ -1151,7 +1469,24 @@ public class GameView extends View {
         float x = e.getX(), y = e.getY();
         int act = e.getActionMasked();
 
+        if (searching) {
+            if (act == MotionEvent.ACTION_UP && cancelSearchBtn.contains(x, y)) cancelSearch();
+            return true;
+        }
+        if (leaveConfirm) {
+            if (act == MotionEvent.ACTION_UP) {
+                if (leaveYes.contains(x, y)) forfeit();
+                else if (leaveNo.contains(x, y)) leaveConfirm = false;
+            }
+            return true;
+        }
+
         if (screen == MENU) {
+            if (act == MotionEvent.ACTION_UP && onlineBtn.contains(x, y)) {
+                if (onlineGame && gameInProgress()) { screen = PLAY; return true; }
+                startSearch();
+                return true;
+            }
             if (act == MotionEvent.ACTION_UP) {
                 for (int i = 0; i < 5; i++) {
                     if (levelBtns[i].contains(x, y)) {
@@ -1163,8 +1498,13 @@ public class GameView extends View {
                     screen = PLAY;
                     lastNs = 0;
                 } else if (startBtn.contains(x, y)) {
-                    breaker = 0;
-                    newGame();
+                    if (onlineGame && gameInProgress()) {
+                        leaveConfirm = true;
+                        screen = PLAY;
+                    } else {
+                        breaker = 0;
+                        newGame();
+                    }
                 }
                 invalidate();
             }
@@ -1174,8 +1514,11 @@ public class GameView extends View {
         if (phase == OVER) {
             if (act == MotionEvent.ACTION_UP) {
                 if (againBtn.contains(x, y)) {
-                    breaker = 1 - breaker;
-                    newGame();
+                    if (onlineOver()) startSearch();
+                    else {
+                        breaker = 1 - breaker;
+                        newGame();
+                    }
                 } else if (overMenuBtn.contains(x, y)) {
                     screen = MENU;
                 }
@@ -1186,10 +1529,11 @@ public class GameView extends View {
         if (cheatOpen) return cheatTouch(e);
         if (act == MotionEvent.ACTION_DOWN && menuBtn.contains(x, y)) {
             touchMode = T_NONE;
-            screen = MENU;
+            if (onlineGame) leaveConfirm = true;
+            else screen = MENU;
             return true;
         }
-        if (act == MotionEvent.ACTION_DOWN && cheatBtn.contains(x, y)) {
+        if (act == MotionEvent.ACTION_DOWN && !onlineGame && cheatBtn.contains(x, y)) {
             touchMode = T_NONE;
             spinOpen = false;
             cheatOpen = true;
