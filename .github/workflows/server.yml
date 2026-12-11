@@ -69,4 +69,4 @@ jobs:
           echo "server: $url"
           [ -n "$url" ]
           curl -s -X PUT --data "\"$url\"" "$DB/meta/api.json?auth=$FIREBASE_DB_SECRET"
-          sleep 5; curl -s "$url/"
+          sleep 5; curl -s "$url/" || echo "(new workers.dev address may need a few minutes for its certificate)"
