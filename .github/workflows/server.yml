@@ -59,7 +59,14 @@ jobs:
           code=$(curl -s -o /dev/stderr -w '%{http_code}' -X PUT --data-binary @database.rules.json "$DB/.settings/rules.json?auth=$FIREBASE_DB_SECRET")
           echo "rules: $code"; [ "$code" = "200" ]
           url=$(grep -o 'https://[a-zA-Z0-9.-]*workers\.dev' deploy.log | head -1)
+          if [ -z "$url" ]; then
+            # Ask Cloudflare for the account's workers.dev subdomain and make sure the Worker is on it.
+            sub=$(curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/subdomain" | python3 -c "import json,sys; print((json.load(sys.stdin).get('result') or {}).get('subdomain',''))")
+            curl -s -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" --data '{"enabled":true}' \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/yixin-api/subdomain" > /dev/null
+            [ -n "$sub" ] && url="https://yixin-api.$sub.workers.dev"
+          fi
           echo "server: $url"
           [ -n "$url" ]
           curl -s -X PUT --data "\"$url\"" "$DB/meta/api.json?auth=$FIREBASE_DB_SECRET"
-          curl -s "$url/"
+          sleep 5; curl -s "$url/"
