@@ -25,8 +25,12 @@ jobs:
 
       - name: Check secrets
         run: |
+          # Pasted secrets often carry a stray newline or space: strip them.
           for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID FIREBASE_DB_SECRET ADMIN_KEY; do
-            if [ -z "${!v}" ]; then echo "Missing repository secret $v"; exit 1; fi
+            val=$(printf '%s' "${!v}" | tr -d '[:space:]')
+            if [ -z "$val" ]; then echo "Missing repository secret $v"; exit 1; fi
+            echo "::add-mask::$val"
+            echo "$v=$val" >> "$GITHUB_ENV"
           done
 
       - name: Test server logic
