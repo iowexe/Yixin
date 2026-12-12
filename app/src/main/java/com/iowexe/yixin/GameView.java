@@ -122,6 +122,18 @@ public class GameView extends View {
     private final Path path = new Path();
 
     private final Sfx sfx;
+    // Settings
+    private boolean soundOn = true, powerRight;
+    private int volume = 80, fineSens = 50;
+    private int settingDrag;   // 0 none, 1 volume, 2 sensitivity
+    private final RectF gearBtn = new RectF(), setSoundOn = new RectF(), setSoundOff = new RectF(),
+            setVol = new RectF(), setLeft = new RectF(), setRight = new RectF(), setSens = new RectF(),
+            setReset = new RectF();
+
+    /** Fine-aim speed multiplier, 0.25x .. 4x with 1x in the middle. */
+    private double fineMult() {
+        return Math.pow(16, fineSens / 100.0 - 0.5);
+    }
 
     public GameView(Context ctx) {
         super(ctx);
@@ -129,6 +141,12 @@ public class GameView extends View {
         dp = ctx.getResources().getDisplayMetrics().density;
         prefs = ctx.getSharedPreferences("yixin", Context.MODE_PRIVATE);
         level = prefs.getInt("level", 3);
+        soundOn = prefs.getBoolean("soundOn", true);
+        volume = prefs.getInt("volume", 80);
+        powerRight = prefs.getBoolean("powerRight", false);
+        fineSens = prefs.getInt("fineSens", 50);
+        sfx.muted = !soundOn;
+        sfx.volume = volume / 100f;
         stroke.setStyle(Paint.Style.STROKE);
         dash.setStyle(Paint.Style.STROKE);
         text.setTypeface(Typeface.DEFAULT_BOLD);
@@ -842,10 +860,11 @@ public class GameView extends View {
         float bw = Math.min(left * 0.42f, 46 * dp);
         float bh = (tableBottom - tableTop) * 0.78f;
         float by = (tableTop + tableBottom) / 2 - bh / 2;
-        powerBar.set(left / 2 - bw / 2, by, left / 2 + bw / 2, by + bh);
-        fineBar.set(w - left / 2 - bw / 2, by, w - left / 2 + bw / 2, by + bh);
+        RectF leftBar = powerRight ? fineBar : powerBar, rightBar = powerRight ? powerBar : fineBar;
+        leftBar.set(left / 2 - bw / 2, by, left / 2 + bw / 2, by + bh);
+        rightBar.set(w - left / 2 - bw / 2, by, w - left / 2 + bw / 2, by + bh);
         menuBtn.set(10 * dp, hud * 0.18f, 10 * dp + Math.max(left - 20 * dp, 56 * dp), hud * 0.82f);
-        spinCx = fineBar.centerX();
+        spinCx = w - left / 2;
         spinCy = hud * 0.5f;
         spinR = Math.min(hud * 0.4f, left * 0.32f);
         balls.setRadius((float) (R * sc));
@@ -976,6 +995,11 @@ public class GameView extends View {
         startBtn.setEmpty();
         onlineBtn.setEmpty();
 
+        float gs = vh * 0.1f;
+        gearBtn.set(vw - 14 * dp - gs, 10 * dp, vw - 14 * dp, 10 * dp + gs);
+        button(c, gearBtn, "", 0xFF2A2F3A, 0xFF444B5A);
+        drawGear(c, gearBtn.centerX(), gearBtn.centerY(), gs * 0.3f);
+
         friendsBtn.set(vw - 14 * dp - vw * 0.12f, vh * 0.86f, vw - 14 * dp, vh * 0.96f);
         button(c, friendsBtn, "好友", 0xFF2A2F3A, 0xFF70A0E0);
 
@@ -1015,7 +1039,7 @@ public class GameView extends View {
 
     // ---------------------------------------------------------------- overlays
 
-    private static final int OV_NONE = 0, OV_PROFILE = 1, OV_BOARD = 2, OV_FRIENDS = 3;
+    private static final int OV_NONE = 0, OV_PROFILE = 1, OV_BOARD = 2, OV_FRIENDS = 3, OV_SETTINGS = 4;
     private int overlay = OV_NONE;
     private Account.Profile shown;
     private boolean shownIsMe, shownIsFriend;
@@ -1109,6 +1133,11 @@ public class GameView extends View {
         float left = ovPanel.left + vw * 0.03f, right = ovPanel.right - vw * 0.03f;
         float y = ovPanel.top + vh * 0.1f;
         text.setTextAlign(Paint.Align.LEFT);
+        if (overlay == OV_SETTINGS) {
+            drawSettings(c, left, right, y);
+            text.setTextAlign(Paint.Align.CENTER);
+            return;
+        }
         if (overlay == OV_PROFILE) {
             if (shown != null) {
                 Account.Profile p = shown;
@@ -1239,7 +1268,141 @@ public class GameView extends View {
         }
     }
 
+    private void drawSettings(Canvas c, float left, float right, float y) {
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.06f);
+        c.drawText("设定", left, y, text);
+
+        float rowH = vh * 0.14f, ctlL = left + (right - left) * 0.36f, bh = vh * 0.085f;
+        float gap = 10 * dp, half = (right - ctlL - gap) / 2;
+        String[] labels = {"音效", "音量", "力度条位置", "微调灵敏度"};
+        float[] cy = new float[4];
+        for (int i = 0; i < 4; i++) {
+            cy[i] = y + vh * 0.02f + rowH * i + rowH / 2;
+            text.setTextAlign(Paint.Align.LEFT);
+            text.setColor(0xFFC8CFDC);
+            text.setTextSize(vh * 0.042f);
+            c.drawText(labels[i], left, cy[i] + text.getTextSize() * 0.35f, text);
+        }
+        text.setTextAlign(Paint.Align.CENTER);
+
+        setSoundOn.set(ctlL, cy[0] - bh / 2, ctlL + half, cy[0] + bh / 2);
+        setSoundOff.set(ctlL + half + gap, cy[0] - bh / 2, right, cy[0] + bh / 2);
+        toggle(c, setSoundOn, "开", soundOn);
+        toggle(c, setSoundOff, "关", !soundOn);
+
+        setVol.set(ctlL, cy[1] - bh / 2, right - vw * 0.06f, cy[1] + bh / 2);
+        slider(c, setVol, volume / 100f, soundOn ? 0xFF6FE39B : 0xFF5A6070);
+        text.setTextAlign(Paint.Align.RIGHT);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.038f);
+        c.drawText(String.valueOf(volume), right, cy[1] + text.getTextSize() * 0.35f, text);
+
+        setLeft.set(ctlL, cy[2] - bh / 2, ctlL + half, cy[2] + bh / 2);
+        setRight.set(ctlL + half + gap, cy[2] - bh / 2, right, cy[2] + bh / 2);
+        text.setTextAlign(Paint.Align.CENTER);
+        toggle(c, setLeft, "左侧", !powerRight);
+        toggle(c, setRight, "右侧", powerRight);
+
+        setSens.set(ctlL, cy[3] - bh / 2, right - vw * 0.06f, cy[3] + bh / 2);
+        slider(c, setSens, fineSens / 100f, 0xFF70A0E0);
+        text.setTextAlign(Paint.Align.RIGHT);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.038f);
+        c.drawText(String.format(java.util.Locale.US, "x%.1f", fineMult()), right, cy[3] + text.getTextSize() * 0.35f, text);
+        text.setTextAlign(Paint.Align.CENTER);
+
+        float rw = vw * 0.16f;
+        setReset.set(ovPanel.centerX() - rw / 2, ovPanel.bottom - vh * 0.13f, ovPanel.centerX() + rw / 2, ovPanel.bottom - vh * 0.04f);
+        button(c, setReset, "恢复默认", 0xFF2A2F3A, 0xFF444B5A);
+    }
+
+    private void toggle(Canvas c, RectF r, String label, boolean on) {
+        button(c, r, label, on ? 0xFF2E7D4F : 0xFF2A2F3A, on ? 0xFF6FE39B : 0xFF444B5A);
+    }
+
+    private void slider(Canvas c, RectF r, float v, int color) {
+        float cyy = r.centerY(), th = 6 * dp, kr = r.height() * 0.32f;
+        float x0 = r.left + kr, x1 = r.right - kr, kx = x0 + (x1 - x0) * v;
+        fill.setShader(null);
+        fill.setColor(0xFF2A2F3A);
+        c.drawRoundRect(x0, cyy - th / 2, x1, cyy + th / 2, th / 2, th / 2, fill);
+        fill.setColor(color);
+        c.drawRoundRect(x0, cyy - th / 2, kx, cyy + th / 2, th / 2, th / 2, fill);
+        fill.setColor(Color.WHITE);
+        c.drawCircle(kx, cyy, kr, fill);
+        stroke.setColor(color);
+        stroke.setStrokeWidth(2 * dp);
+        c.drawCircle(kx, cyy, kr, stroke);
+    }
+
+    private int sliderValue(RectF r, float x) {
+        float kr = r.height() * 0.32f;
+        float v = (x - r.left - kr) / (r.width() - 2 * kr);
+        return Math.round(Math.max(0, Math.min(1, v)) * 100);
+    }
+
+    private void drawGear(Canvas c, float cx, float cy, float r) {
+        path.reset();
+        int teeth = 8;
+        for (int i = 0; i < teeth * 4; i++) {
+            double a = Math.PI * 2 * i / (teeth * 4) - Math.PI / 2;
+            float rr = (i % 4 == 0 || i % 4 == 1) ? r : r * 0.74f;
+            float px = cx + (float) Math.cos(a) * rr, py = cy + (float) Math.sin(a) * rr;
+            if (i == 0) path.moveTo(px, py); else path.lineTo(px, py);
+        }
+        path.close();
+        fill.setShader(null);
+        fill.setColor(0xFFC8CFDC);
+        c.drawPath(path, fill);
+        fill.setColor(0xFF2A2F3A);
+        c.drawCircle(cx, cy, r * 0.34f, fill);
+    }
+
+    private void settingsTouch(MotionEvent e) {
+        float x = e.getX(), y = e.getY();
+        int act = e.getActionMasked();
+        if (act == MotionEvent.ACTION_DOWN) {
+            if (setVol.contains(x, y)) settingDrag = 1;
+            else if (setSens.contains(x, y)) settingDrag = 2;
+        }
+        if (settingDrag != 0 && (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE || act == MotionEvent.ACTION_UP)) {
+            if (settingDrag == 1) { volume = sliderValue(setVol, x); sfx.volume = volume / 100f; }
+            else fineSens = sliderValue(setSens, x);
+        }
+        if (act == MotionEvent.ACTION_CANCEL) settingDrag = 0;
+        if (act != MotionEvent.ACTION_UP) return;
+        if (settingDrag != 0) {
+            if (settingDrag == 1) sfx.hit(World.Sounds.BALL, 1600);
+            settingDrag = 0;
+            saveSettings();
+            return;
+        }
+        if (tap(ovClose, x, y) || !tap(ovPanel, x, y)) {
+            overlay = OV_NONE;
+            return;
+        }
+        boolean relayout = false;
+        if (tap(setSoundOn, x, y)) { soundOn = true; sfx.muted = false; sfx.hit(World.Sounds.BALL, 1600); }
+        else if (tap(setSoundOff, x, y)) { soundOn = false; sfx.muted = true; }
+        else if (tap(setLeft, x, y)) { relayout = powerRight; powerRight = false; }
+        else if (tap(setRight, x, y)) { relayout = !powerRight; powerRight = true; }
+        else if (tap(setReset, x, y)) {
+            relayout = powerRight;
+            soundOn = true; volume = 80; powerRight = false; fineSens = 50;
+            sfx.muted = false; sfx.volume = 0.8f;
+        }
+        saveSettings();
+        if (relayout && vw > 0) onSizeChanged(vw, vh, vw, vh);
+    }
+
+    private void saveSettings() {
+        prefs.edit().putBoolean("soundOn", soundOn).putInt("volume", volume)
+                .putBoolean("powerRight", powerRight).putInt("fineSens", fineSens).apply();
+    }
+
     private boolean overlayTouch(MotionEvent e) {
+        if (overlay == OV_SETTINGS) { settingsTouch(e); return true; }
         if (e.getActionMasked() != MotionEvent.ACTION_UP) return true;
         float x = e.getX(), y = e.getY();
         final Account a = account();
@@ -2147,6 +2310,11 @@ public class GameView extends View {
     // A button counts only if the finger went down on it and lifted on it.
     private float tapDownX = -1, tapDownY = -1;
 
+    private int uiState() {
+        return screen * 1000 + overlay * 100 + (leaveConfirm ? 1 : 0) + (searching ? 2 : 0)
+                + (spinOpen ? 4 : 0) + (updateRequired ? 8 : 0) + (phase == OVER ? 16 : 0);
+    }
+
     private boolean tap(RectF r, float x, float y) {
         return r.contains(x, y) && r.contains(tapDownX, tapDownY);
     }
@@ -2160,13 +2328,18 @@ public class GameView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        sfx.muted = false;
+        sfx.muted = !soundOn;
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { tapDownX = e.getX(); tapDownY = e.getY(); }
+        int act0 = e.getActionMasked();
+        if (act0 == MotionEvent.ACTION_DOWN) { tapDownX = e.getX(); tapDownY = e.getY(); }
+        int before = uiState();
         boolean r = handleTouch(e);
+        // If this finger just switched screens (like 菜单 opening the main menu), lifting it
+        // must not press whatever button now sits under it.
+        if (act0 != MotionEvent.ACTION_UP && uiState() != before) tapDownX = tapDownY = Float.NaN;
         if (e.getActionMasked() == MotionEvent.ACTION_MOVE || e.getActionMasked() == MotionEvent.ACTION_DOWN) sendAim();
         invalidate();
         return r;
@@ -2211,6 +2384,9 @@ public class GameView extends View {
                     openBoard();
                 } else if (tap(friendsBtn, x, y)) {
                     openFriends();
+                } else if (tap(gearBtn, x, y)) {
+                    overlay = OV_SETTINGS;
+                    overlayStatus = null;
                 } else {
                     for (int i = 0; i < 4; i++) {
                         if (!tap(modeBtns[i], x, y)) continue;
@@ -2274,11 +2450,12 @@ public class GameView extends View {
 
         switch (act) {
             case MotionEvent.ACTION_DOWN: {
-                if (x < tableLeft) {
+                boolean leftSide = x < tableLeft, rightSide = x > tableRight;
+                if (powerRight ? rightSide : leftSide) {
                     touchMode = T_POWER;
                     downY = y;
                     power = 0;
-                } else if (x > tableRight) {
+                } else if (powerRight ? leftSide : rightSide) {
                     touchMode = T_FINE;
                     lastY = y;
                 } else {
@@ -2305,7 +2482,7 @@ public class GameView extends View {
                     power = Math.max(0, Math.min(1, (y - downY) / powerBar.height()));
                 } else if (touchMode == T_FINE) {
                     float d = y - lastY;
-                    aim += d * 0.0006 / dp;
+                    aim += d * 0.0006 * fineMult() / dp;
                     fineOffset += d;
                     lastY = y;
                 } else if (touchMode == T_AIM) {

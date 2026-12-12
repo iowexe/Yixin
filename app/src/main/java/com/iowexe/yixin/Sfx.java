@@ -18,6 +18,7 @@ final class Sfx implements World.Sounds {
     private final Random rnd = new Random();
     private int ballNext;
     boolean muted;
+    float volume = 0.8f;
 
     Sfx(Context ctx) {
         AudioAttributes attrs = new AudioAttributes.Builder()
@@ -79,6 +80,7 @@ final class Sfx implements World.Sounds {
     }
 
     private void play(int id, float vol, float rate) {
+        vol *= volume;
         if (muted || id == 0 || vol <= 0.02f) return;
         pool.play(id, vol, vol, 1, 0, rate);
     }
