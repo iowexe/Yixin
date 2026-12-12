@@ -123,12 +123,12 @@ public class GameView extends View {
 
     private final Sfx sfx;
     // Settings
-    private boolean soundOn = true, powerRight;
+    private boolean soundOn = true, powerRight, showRail = true;
     private int volume = 80, fineSens = 50;
     private int settingDrag;   // 0 none, 1 volume, 2 sensitivity
     private final RectF gearBtn = new RectF(), setSoundOn = new RectF(), setSoundOff = new RectF(),
             setVol = new RectF(), setLeft = new RectF(), setRight = new RectF(), setSens = new RectF(),
-            setReset = new RectF();
+            setReset = new RectF(), setRailOn = new RectF(), setRailOff = new RectF();
 
     /** Fine-aim speed multiplier, 0.25x .. 4x with 1x in the middle. */
     private double fineMult() {
@@ -145,6 +145,7 @@ public class GameView extends View {
         volume = prefs.getInt("volume", 80);
         powerRight = prefs.getBoolean("powerRight", false);
         fineSens = prefs.getInt("fineSens", 50);
+        showRail = prefs.getBoolean("showRail", true);
         sfx.muted = !soundOn;
         sfx.volume = volume / 100f;
         stroke.setStyle(Paint.Style.STROKE);
@@ -181,7 +182,7 @@ public class GameView extends View {
         endOnline(false);
         mode = "ai";
         startGame(breaker, rnd, new String[]{"你", "AI"});
-        if (game.current == 1) startAi();
+        if (game.current == 1) startAi(level, false);
         invalidate();
     }
 
@@ -193,6 +194,7 @@ public class GameView extends View {
         balls.reset(game.w, rnd);
         version++;
         for (int i = 0; i < World.N; i++) { prevOn[i] = game.w.on[i]; dropAt[i] = 0; }
+        railBalls.clear();
         spinX = spinY = 0;
         spinOpen = false;
         phase = IDLE;
@@ -409,8 +411,8 @@ public class GameView extends View {
         final OnlineSession[] holder = new OnlineSession[1];
         holder[0] = new OnlineSession(a, new OnlineSession.Listener() {
             @Override public void onStatus(String t) { post(() -> { if (online == holder[0]) { searchStatus = t; invalidate(); } }); }
-            @Override public void onMatched(int me, long seed, int br, String opp, String uid, String md, int score) {
-                post(() -> { if (online == holder[0]) onMatched(me, seed, br, opp, uid, md, score); });
+            @Override public void onMatched(int me, long seed, int br, String opp, String uid, String md, int score, int botLv) {
+                post(() -> { if (online == holder[0]) onMatched(me, seed, br, opp, uid, md, score, botLv); });
             }
             @Override public void onMove(int n, Map<String, Object> m) {
                 post(() -> { if (online == holder[0]) { pendingMoves.put(n, m); pumpRemote(); } });
@@ -475,8 +477,10 @@ public class GameView extends View {
         pendingStates.clear();
     }
 
-    private void onMatched(int me, long seed, int breakerShared, String opp, String uid, String md, int score) {
+    private void onMatched(int me, long seed, int breakerShared, String opp, String uid, String md, int score, int botLv) {
         searching = false;
+        botGame = botLv > 0;
+        botLevel = Math.max(1, Math.min(5, botLv));
         oppName = opp;
         oppUid = uid;
         oppScore = score;
@@ -497,7 +501,34 @@ public class GameView extends View {
         game.message = ("ranked".equals(mode) ? "排名战" : "休闲池") + "配对成功！对手：" + oppName + "，" + game.message;
         phase = game.current == 0 ? IDLE : REMOTE;
         turnStart = System.nanoTime();
+        if (botGame && game.current == 1) startAi(botLevel, true);
         invalidate();
+    }
+
+    // TEST ONLY (remove before launch with the server's bots): a bot opponent from the matchmaking
+    // pool. This phone plays its shots with the AI; only our report goes to the server.
+    private boolean botGame;
+    private int botLevel = 3;
+    private int shooter;
+
+    private void botAfterShot() {
+        int seat = shooter == 0 ? myShared() : 1 - myShared();
+        for (int k = 0; k < 4; k++) seatStats[seat][k] += game.lastShot[k];
+        moveCount++;
+        version++;
+        calledManual = false;
+        remoteShot = false;
+        if (game.winner >= 0) {
+            phase = OVER;
+            sendReport("normal");
+            endOnline(false);
+            return;
+        }
+        turnStart = System.nanoTime();
+        lastValidX = game.w.x[0];
+        lastValidY = game.w.y[0];
+        if (game.current == 1) startAi(botLevel, true);
+        else phase = IDLE;
     }
 
     private int myShared() {
@@ -609,7 +640,7 @@ public class GameView extends View {
     }
 
     private void sendAim() {
-        if (onlineGame && online != null && phase == IDLE && game.current == 0) {
+        if (onlineGame && online != null && !botGame && phase == IDLE && game.current == 0) {
             online.sendAim(aim, game.w.x[0], game.w.y[0]);
         }
     }
@@ -627,6 +658,7 @@ public class GameView extends View {
     private void forfeit() {
         if (game != null && game.winner < 0) {
             game.winner = 1;
+            if (botGame && onlineGame) sendReport("left");
             game.message = "你离开了对局";
             phase = OVER;
             resultText = "ranked".equals(mode) ? "中途离开会被扣排名分" : null;
@@ -646,6 +678,12 @@ public class GameView extends View {
             touchMode = T_NONE;
             spinOpen = false;
             power = 0;
+            if (botGame) {
+                shooter = 0;
+                game.timeoutFoul();
+                botAfterShot();
+                return;
+            }
             online.sendMove(moveCount, GameSync.timeoutMove());
             game.timeoutFoul();
             sendMyState();
@@ -696,7 +734,8 @@ public class GameView extends View {
 
     private void shoot() {
         shotCalled = game.targetIsEight(0) ? currentCall() : -1;
-        if (onlineGame && online != null) {
+        shooter = game.current;
+        if (onlineGame && online != null && !botGame) {
             online.sendMove(moveCount, GameSync.move(aim, power, spinX, spinY,
                     game.w.x[0], game.w.y[0], shotCalled));
         }
@@ -710,6 +749,10 @@ public class GameView extends View {
     }
 
     private void afterShot() {
+        if (onlineGame && botGame) {
+            botAfterShot();
+            return;
+        }
         if (onlineGame) {
             if (remoteShot) {
                 // Their shot finished here: wait for their table state, then carry on.
@@ -737,7 +780,7 @@ public class GameView extends View {
             return;
         }
         if (game.current == 1) {
-            startAi();
+            startAi(level, false);
         } else {
             phase = IDLE;
             lastValidX = game.w.x[0];
@@ -745,16 +788,17 @@ public class GameView extends View {
         }
     }
 
-    private void startAi() {
+    /** humanLike: take a player's usual time to aim (test bots in online games). */
+    private void startAi(int lv, boolean humanLike) {
         phase = AI_THINK;
         final Game snapshot = game.copy();
-        final int lv = level;
+        final long minMs = humanLike ? 1500 + rnd.nextInt(3500) : 700;
         final long seed = rnd.nextLong();
         final int myGen = gen;
         new Thread(() -> {
             long t0 = System.currentTimeMillis();
             AI.Shot s = new AI(lv, new Random(seed)).think(snapshot);
-            long left = 700 - (System.currentTimeMillis() - t0);
+            long left = minMs - (System.currentTimeMillis() - t0);
             if (left > 0) {
                 try { Thread.sleep(left); } catch (InterruptedException ignored) { }
             }
@@ -829,6 +873,7 @@ public class GameView extends View {
             } else {
                 aim = aiShot.angle;
                 shotCalled = aiShot.called;
+                shooter = game.current;
                 sfx.cue(aiShot.power);
                 game.beginShot(aiShot.angle, aiShot.power, aiShot.spinX, aiShot.spinY);
                 power = 0;
@@ -864,6 +909,13 @@ public class GameView extends View {
         leftBar.set(left / 2 - bw / 2, by, left / 2 + bw / 2, by + bh);
         rightBar.set(w - left / 2 - bw / 2, by, w - left / 2 + bw / 2, by + bh);
         menuBtn.set(10 * dp, hud * 0.18f, 10 * dp + Math.max(left - 20 * dp, 56 * dp), hud * 0.82f);
+        // Pocketed-ball rail between the table and the right-hand bar.
+        float gapL = tableRight, gapR = rightBar.left;
+        float railW = Math.min((float) (R * sc) * 2.5f, (gapR - gapL) * 0.78f);
+        float railCx = (gapL + gapR) / 2;
+        float rTop = tableTop + (float) (RAIL * sc) * 0.35f, rBot = tableBottom - (float) (RAIL * sc) * 0.35f;
+        if (railW < (float) (R * sc) * 1.3f) rail.setEmpty();
+        else rail.set(railCx - railW / 2, rTop, railCx + railW / 2, rBot);
         spinCx = w - left / 2;
         spinCy = hud * 0.5f;
         spinR = Math.min(hud * 0.4f, left * 0.32f);
@@ -888,6 +940,7 @@ public class GameView extends View {
         } else {
             drawTable(c);
             drawDropping(c);
+            if (showRail) drawRail(c);
             drawBalls(c);
             drawGuides(c);
             drawCue(c);
@@ -911,6 +964,7 @@ public class GameView extends View {
         if (phase == MOVING || phase == AI_ANIM || phase == AI_THINK) return true;
         if (onlineGame && (phase == IDLE || phase == REMOTE || phase == SYNC)) return true;
         for (int i = 0; i < World.N; i++) if (dropAt[i] != 0) return true;
+        if (showRail) for (int id : railBalls) if ((System.nanoTime() - railAt[id]) / 1e9 < RAIL_ANIM) return true;
         return (System.nanoTime() - messageAt) / 1e9 < 3.6;
     }
 
@@ -1273,11 +1327,11 @@ public class GameView extends View {
         text.setTextSize(vh * 0.06f);
         c.drawText("设定", left, y, text);
 
-        float rowH = vh * 0.14f, ctlL = left + (right - left) * 0.36f, bh = vh * 0.085f;
+        float rowH = vh * 0.118f, ctlL = left + (right - left) * 0.36f, bh = vh * 0.085f;
         float gap = 10 * dp, half = (right - ctlL - gap) / 2;
-        String[] labels = {"音效", "音量", "力度条位置", "微调灵敏度"};
-        float[] cy = new float[4];
-        for (int i = 0; i < 4; i++) {
+        String[] labels = {"音效", "音量", "力度条位置", "微调灵敏度", "进球轨道"};
+        float[] cy = new float[5];
+        for (int i = 0; i < 5; i++) {
             cy[i] = y + vh * 0.02f + rowH * i + rowH / 2;
             text.setTextAlign(Paint.Align.LEFT);
             text.setColor(0xFFC8CFDC);
@@ -1311,6 +1365,11 @@ public class GameView extends View {
         text.setTextSize(vh * 0.038f);
         c.drawText(String.format(java.util.Locale.US, "x%.1f", fineMult()), right, cy[3] + text.getTextSize() * 0.35f, text);
         text.setTextAlign(Paint.Align.CENTER);
+
+        setRailOn.set(ctlL, cy[4] - bh / 2, ctlL + half, cy[4] + bh / 2);
+        setRailOff.set(ctlL + half + gap, cy[4] - bh / 2, right, cy[4] + bh / 2);
+        toggle(c, setRailOn, "显示", showRail);
+        toggle(c, setRailOff, "隐藏", !showRail);
 
         float rw = vw * 0.16f;
         setReset.set(ovPanel.centerX() - rw / 2, ovPanel.bottom - vh * 0.13f, ovPanel.centerX() + rw / 2, ovPanel.bottom - vh * 0.04f);
@@ -1387,9 +1446,11 @@ public class GameView extends View {
         else if (tap(setSoundOff, x, y)) { soundOn = false; sfx.muted = true; }
         else if (tap(setLeft, x, y)) { relayout = powerRight; powerRight = false; }
         else if (tap(setRight, x, y)) { relayout = !powerRight; powerRight = true; }
+        else if (tap(setRailOn, x, y)) showRail = true;
+        else if (tap(setRailOff, x, y)) showRail = false;
         else if (tap(setReset, x, y)) {
             relayout = powerRight;
-            soundOn = true; volume = 80; powerRight = false; fineSens = 50;
+            soundOn = true; volume = 80; powerRight = false; fineSens = 50; showRail = true;
             sfx.muted = false; sfx.volume = 0.8f;
         }
         saveSettings();
@@ -1398,7 +1459,8 @@ public class GameView extends View {
 
     private void saveSettings() {
         prefs.edit().putBoolean("soundOn", soundOn).putInt("volume", volume)
-                .putBoolean("powerRight", powerRight).putInt("fineSens", fineSens).apply();
+                .putBoolean("powerRight", powerRight).putInt("fineSens", fineSens)
+                .putBoolean("showRail", showRail).apply();
     }
 
     private boolean overlayTouch(MotionEvent e) {
@@ -1754,6 +1816,65 @@ public class GameView extends View {
         }
     }
 
+    // ---------------------------------------------------------------- pocketed-ball rail
+
+    private static final double RAIL_ANIM = 0.75;
+    private final java.util.ArrayList<Integer> railBalls = new java.util.ArrayList<>();
+    private final long[] railAt = new long[World.N];
+    private final RectF rail = new RectF();
+
+    /** Keeps the rail in step with the table (e.g. after an online state is adopted). */
+    private void syncRail() {
+        for (int k = railBalls.size() - 1; k >= 0; k--) if (game.w.on[railBalls.get(k)]) railBalls.remove(k);
+        for (int i = 1; i < World.N; i++) {
+            if (!game.w.on[i] && !railBalls.contains(i) && dropAt[i] == 0) {
+                railBalls.add(i);
+                railAt[i] = System.nanoTime();
+            }
+        }
+    }
+
+    private void drawRail(Canvas c) {
+        if (rail.isEmpty()) return;
+        syncRail();
+        float w = rail.width(), rad = w / 2;
+        // Frame and the dark tube inside it.
+        fill.setShader(new LinearGradient(rail.left, 0, rail.right, 0,
+                new int[]{0xFF3A2416, 0xFF6B4428, 0xFF3A2416}, null, Shader.TileMode.CLAMP));
+        c.drawRoundRect(rail, rad, rad, fill);
+        float in = w * 0.1f;
+        RectF tube = new RectF(rail.left + in, rail.top + in, rail.right - in, rail.bottom - in);
+        float tr = tube.width() / 2;
+        fill.setShader(new LinearGradient(tube.left, 0, tube.right, 0,
+                new int[]{0xFF050608, 0xFF1C2028, 0xFF050608}, null, Shader.TileMode.CLAMP));
+        c.drawRoundRect(tube, tr, tr, fill);
+        fill.setShader(null);
+
+        float br = Math.min(tr * 0.9f, tube.height() / (World.N - 1) / 2.06f);
+        float step = br * 2.06f;
+        long now = System.nanoTime();
+        c.save();
+        c.clipRect(tube);
+        for (int k = 0; k < railBalls.size(); k++) {
+            int id = railBalls.get(k);
+            double t = (now - railAt[id]) / 1e9 / RAIL_ANIM;
+            if (t < 0) continue;
+            float slotY = tube.bottom - br * 1.03f - k * step;
+            float startY = tube.top - br;
+            float y;
+            if (t >= 1) y = slotY;
+            else if (t < 0.8) { double e = t / 0.8; y = startY + (slotY - startY) * (float) (e * e); }
+            else { double b = (t - 0.8) / 0.2; y = slotY - (float) (Math.sin(b * Math.PI) * br * 0.25); }   // small bounce
+            drawBall(c, id, tube.centerX(), y, br, false);
+        }
+        c.restore();
+        // Glass highlight over the tube.
+        fill.setShader(new LinearGradient(tube.left, 0, tube.right, 0,
+                new int[]{0x00FFFFFF, 0x30FFFFFF, 0x00FFFFFF, 0x00FFFFFF}, new float[]{0f, 0.25f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRoundRect(tube, tr, tr, fill);
+        fill.setShader(null);
+    }
+
     private void trackDrops() {
         World w = game.w;
         for (int i = 0; i < World.N; i++) {
@@ -1764,6 +1885,10 @@ public class GameView extends View {
                 dropX[i] = w.x[i];
                 dropY[i] = w.y[i];
                 dropPocket[i] = k;
+                if (i != 0 && !railBalls.contains(i)) {
+                    railBalls.add(i);
+                    railAt[i] = System.nanoTime() + 300_000_000L;   // after it has dropped into the pocket
+                }
             }
             prevOn[i] = w.on[i];
         }
@@ -2052,7 +2177,7 @@ public class GameView extends View {
                 bx += mr * 2.3f;
             }
         }
-        if (onlineGame && game.current == p && game.winner < 0 && (phase == IDLE || phase == REMOTE)) {
+        if (onlineGame && game.current == p && game.winner < 0 && (phase == IDLE || phase == REMOTE || (botGame && phase == AI_THINK))) {
             double left = shotClockLeft();
             text.setColor(left < 8 ? 0xFFFF5252 : 0xFFFFD54F);
             text.setTextSize(r.height() * 0.4f);
@@ -2069,7 +2194,7 @@ public class GameView extends View {
             c.drawText("同步中…", r.right - r.height() * 0.3f, r.centerY() + text.getTextSize() * 0.35f, text);
             text.setTextAlign(Paint.Align.CENTER);
         }
-        if (game.current == p && phase == AI_THINK) {
+        if (game.current == p && phase == AI_THINK && !onlineGame) {
             text.setColor(0xFFFFD54F);
             text.setTextSize(r.height() * 0.3f);
             text.setTextAlign(Paint.Align.RIGHT);

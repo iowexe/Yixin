@@ -179,5 +179,39 @@ check((await vcall(29)) === 426 && (await vcall(0)) === 426, "old or missing app
 check((await vcall(30)) === 200, "current app version can queue");
 await call("uDDDDDDDDDDD", "/cancel", { mode: "casual" });
 
+// ---------------------------------------------------------------- test bots
+delete root.meta.version;
+let ad = await adminCall({ key: "adm", action: "botsCreate", count: 10 });
+check(ad.made === 10 && Object.keys(root.bots).length === 10, "admin creates 10 bot accounts");
+const botUids = Object.keys(root.bots);
+check(botUids.every((b) => /^[A-Za-z0-9]{10,40}$/.test(b) && root.ranks[b] && root.users[b].public.code), "bots have ids, codes and leaderboard entries");
+q = await call("uBBBBBBBBBBB", "/queue", { mode: "ranked", bots: true });
+for (const k of Object.keys(root.queue.ranked)) root.queue.ranked[k].since -= 30000;
+q = await call("uBBBBBBBBBBB", "/queue", { mode: "ranked", bots: true });
+check(q.body.status === "waiting", "bots off: keeps waiting");
+await adminCall({ key: "adm", action: "botsConfig", enabled: true, after: 8 });
+q = await call("uBBBBBBBBBBB", "/queue", { mode: "ranked" });
+check(q.body.status === "waiting", "old app without bot support never gets a bot");
+q = await call("uBBBBBBBBBBB", "/queue", { mode: "ranked", bots: true });
+check(q.body.status === "matched" && root.rooms[q.body.room].bot, "bots on: matched with a bot after waiting");
+const br = root.rooms[q.body.room], bseat = br.bot.seat, hseat = 1 - bseat;
+const botUid = br["p" + bseat].uid;
+check(botUids.includes(botUid) && br["p" + hseat].uid === "uBBBBBBBBBBB" && br.bot.level >= 1 && br.bot.level <= 5, "room marks the bot seat and AI level");
+check(!root.queue.ranked || !root.queue.ranked.uBBBBBBBBBBB, "human left the queue");
+const bRating = root.users[botUid].public.r, hRating = root.users.uBBBBBBBBBBB.public.r;
+r = await call(botUid, "/result", { room: q.body.room, report: { winner: bseat, stats: s0 } });
+check(r.status === 403, "nobody can report as the bot");
+const bs = []; bs[hseat] = { pots: 7, bank: 0, combo: 0, fouls: 0, left: 0 }; bs[bseat] = { pots: 3, bank: 0, combo: 0, fouls: 1, left: 4 };
+r = await call("uBBBBBBBBBBB", "/result", { room: q.body.room, report: { winner: hseat, stats: bs } });
+check(r.body.status === "done" && r.body.result.bot, "human's report alone settles a bot game");
+check(root.users.uBBBBBBBBBBB.public.r > hRating && root.users[botUid].public.r <= bRating && root.users[botUid].public.rg === 1, "both scores updated");
+const st = await adminCall({ key: "adm", action: "botsStatus" });
+check(st.enabled && st.bots.length === 10, "admin sees bot status");
+root.friends = { uBBBBBBBBBBB: { [botUid]: true, uCCCCCCCCCCC: true } };
+ad = await adminCall({ key: "adm", action: "botsDelete" });
+check(ad.deleted === 10 && !Object.keys(root.bots || {}).length && botUids.every((b) => !root.users[b] && !(root.ranks || {})[b]), "delete removes every bot");
+check(root.friends.uBBBBBBBBBBB.uCCCCCCCCCCC && !root.friends.uBBBBBBBBBBB[botUid] && !root.meta.bots.enabled, "bot friend entries gone, bots switched off");
+check(Object.values(root.codes).every((u) => !botUids.includes(u)), "bot friend codes released");
+
 console.log(failures ? `\n${failures} FAILED` : "\nall server tests passed");
 process.exit(failures ? 1 : 0);

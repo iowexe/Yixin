@@ -20,7 +20,8 @@ import java.util.concurrent.Executors;
 public final class OnlineSession {
     public interface Listener {
         void onStatus(String text);
-        void onMatched(int me, long seed, int breaker, String opponentName, String opponentUid, String mode, int oppScore);
+        /** botLevel is 0 for a real opponent, or the AI level (1-5) of a test bot that this phone plays. */
+        void onMatched(int me, long seed, int breaker, String opponentName, String opponentUid, String mode, int oppScore, int botLevel);
         void onMove(int n, Map<String, Object> move);
         void onState(int n, Map<String, Object> state);
         void onAim(double angle, double cx, double cy);
@@ -64,7 +65,7 @@ public final class OnlineSession {
                 if (acc.me == null) acc.loadMe();
                 long start = System.currentTimeMillis();
                 while (searching && !closed) {
-                    Map<String, Object> r = acc.call("/queue", Json.map("mode", mode));
+                    Map<String, Object> r = acc.call("/queue", Json.map("mode", mode, "bots", true));
                     if ("matched".equals(Json.str(r.get("status")))) {
                         startRoom(Json.str(r.get("room")));
                         return;
@@ -99,8 +100,10 @@ public final class OnlineSession {
         String oppName = opp != null && Json.str(opp.get("name")) != null ? Json.str(opp.get("name")) : "对手";
         String oppUid = opp != null ? Json.str(opp.get("uid")) : null;
         int oppScore = opp != null ? (int) Json.num(opp.get("r"), 0) : 0;
+        Map<String, Object> bot = Json.obj(r.get("bot"));
+        int botLevel = bot != null && (int) Json.num(bot.get("seat"), -1) != seat ? (int) Json.num(bot.get("level"), 3) : 0;
         l.onMatched(seat, (long) Json.num(r.get("seed"), 1), (int) Json.num(r.get("breaker"), 0), oppName, oppUid,
-                Json.str(r.get("mode")) != null ? Json.str(r.get("mode")) : mode, oppScore);
+                Json.str(r.get("mode")) != null ? Json.str(r.get("mode")) : mode, oppScore, botLevel);
         stream = b.listen("rooms/" + id, new Backend.Listener() {
             @Override public void onEvent(String path, Object data) { dispatch(path, data); }
             @Override public void onError(Exception e) { /* reconnects by itself */ }

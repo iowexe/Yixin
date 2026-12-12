@@ -11,6 +11,15 @@ const REPORT_WINDOW_MS = 7 * 24 * 3600 * 1000;
 const AUTO_LIMIT = 3;            // distinct reporters before an automatic action
 const MUTE_MS = 24 * 3600 * 1000;
 
+// ------------------------------------------------------------------ test bots
+// TEST ONLY, remove before launch: bot accounts that join the matchmaking pool when no real
+// player is found. The human's phone plays the bot's shots with the built-in AI. Turned on and
+// off, created and deleted from the /admin page (meta/bots, bots/{uid}).
+const BOT_NAMES = ["小林", "Kevin", "阿杰", "星河", "Mika", "老王", "Leo", "柠檬茶", "阿宏", "Nova",
+  "子轩", "Ryan", "小雨", "大熊", "Yuki", "阿伟", "Luna", "风之子", "Max", "小鱼"];
+const BOT_RATINGS = [20, 60, 110, 150, 210, 250, 310, 350, 420, 470, 510, 540];
+export const botLevel = (r) => Math.min(5, Math.floor((r || 0) / 100) + 1);   // AI 1..5 by tier
+
 // ------------------------------------------------------------------ helpers
 
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
@@ -156,6 +165,18 @@ async function checkVersion(db, appVersion) {
   if (v.min && !(appVersion >= v.min)) throw new HttpError(426, "你的游戏版本太旧，请更新到最新版本");
 }
 
+async function pickBot(db, rating) {
+  const bots = (await db.get("bots")) || {};
+  let best = null, bestDiff = Infinity;
+  for (const b of Object.keys(bots)) {
+    const rk = await db.get(`ranks/${b}`);
+    if (!rk) continue;
+    const d = Math.abs((rk.r || 0) - rating) + Math.random() * 40;   // some variety between equal bots
+    if (d < bestDiff) { best = { uid: b, r: rk.r || 0, n: rk.n }; bestDiff = d; }
+  }
+  return best;
+}
+
 async function queue(db, uid, body, now) {
   const mode = body.mode === "ranked" ? "ranked" : "casual";
   const mod = (await db.get(`users/${uid}/mod`)) || {};
@@ -183,6 +204,25 @@ async function queue(db, uid, body, now) {
       const window = mode === "ranked" ? 60 + 10 * Math.max(myWait, theirWait) : Infinity;
       const d = Math.abs(q[k].r - q[uid].r);
       if (d <= window && d < bestDiff) { best = k; bestDiff = d; }
+    }
+    if (!best && body.bots === true && myWait >= 1) {
+      const cfg = (await db.get("meta/bots")) || {};
+      if (cfg.enabled && myWait >= (cfg.after ?? 8)) {
+        const bot = await pickBot(db, q[uid].r);
+        if (bot) {
+          delete q[uid];
+          if (!(await db.putIf(`queue/${mode}`, Object.keys(q).length ? q : null, t.etag))) continue;
+          const room = randomId();
+          const botSeat = Math.random() < 0.5 ? 0 : 1;
+          const human = { uid, name: pub.name, r: pub.r || 0 }, b = { uid: bot.uid, name: bot.n, r: bot.r };
+          await db.put(`rooms/${room}`, {
+            mode, p0: botSeat === 0 ? b : human, p1: botSeat === 0 ? human : b,
+            seed: Math.floor(Math.random() * 2147483647), breaker: Math.random() < 0.5 ? 0 : 1, created: now,
+            bot: { seat: botSeat, level: botLevel(bot.r) },
+          });
+          return { status: "matched", room };
+        }
+      }
     }
     if (!best) {
       if (await db.putIf(`queue/${mode}`, q, t.etag)) return { status: "waiting", wait: Math.round(myWait) };
@@ -257,6 +297,15 @@ async function result(db, uid, body, now) {
   if (room.done) return { status: "done", result: room.result || null };
   const mine = sanitizeReport(body.report || {});
   await db.put(`rooms/${roomId}/reports/p${seat}`, { ...mine, t: now });
+  if (room.bot) {
+    // Test bot game: only the human reports, and their phone played both sides.
+    if (seat === room.bot.seat) throw new HttpError(403, "not your game");
+    const final = { ...mine, reason: mine.reason === "left" ? "left" : "normal" };
+    const res = await apply(db, room, final, now);
+    res.bot = true;
+    await db.patch(`rooms/${roomId}`, { done: true, result: res });
+    return { status: "done", result: res };
+  }
   const other = room.reports?.[`p${1 - seat}`];
 
   let final = null, note = null;
@@ -387,6 +436,58 @@ async function admin(db, env, body, now) {
     }
     case "clearReports": await db.del(`reports/${target}`); return { ok: true };
     case "clearFlag": await db.del(`flags/${String(body.room || "")}`); return { ok: true };
+    case "botsStatus": {
+      const cfg = (await db.get("meta/bots")) || {};
+      const bots = (await db.get("bots")) || {};
+      const list = [];
+      for (const b of Object.keys(bots)) {
+        const p = (await db.get(`users/${b}/public`)) || {};
+        list.push({ uid: b, name: p.name, code: p.code, r: p.r || 0, games: p.games || 0, wins: p.wins || 0 });
+      }
+      return { enabled: !!cfg.enabled, after: cfg.after ?? 8, bots: list.sort((a, b) => a.r - b.r) };
+    }
+    case "botsConfig": {
+      const after = clamp(Math.round(Number(body.after) || 8), 1, 120);
+      await db.put("meta/bots", { enabled: !!body.enabled, after });
+      return { ok: true };
+    }
+    case "botsCreate": {
+      const have = (await db.get("bots")) || {};
+      const used = new Set();
+      for (const b of Object.keys(have)) { const p = await db.get(`users/${b}/public`); if (p) used.add(p.name); }
+      const n = clamp(Math.round(Number(body.count) || 10), 1, 20);
+      let made = 0;
+      for (let i = 0; i < n; i++) {
+        const name = BOT_NAMES.find((x) => !used.has(x));
+        if (!name) break;
+        used.add(name);
+        const uid = "bot" + randomId();
+        await register(db, uid, { name }, now);
+        const r = BOT_RATINGS[(Object.keys(have).length + i) % BOT_RATINGS.length];
+        await db.patch(`users/${uid}/public`, { r });
+        await db.patch(`ranks/${uid}`, { r });
+        await db.put(`bots/${uid}`, true);
+        made++;
+      }
+      return { ok: true, made };
+    }
+    case "botsDelete": {
+      // Removes every bot account completely, including friend entries pointing at them.
+      const bots = Object.keys((await db.get("bots")) || {});
+      const friends = (await db.get("friends")) || {};
+      for (const b of bots) {
+        const p = await db.get(`users/${b}/public`);
+        if (p && p.code) await db.del(`codes/${p.code}`);
+        await db.del(`users/${b}`);
+        await db.del(`ranks/${b}`);
+        await db.del(`friendReq/${b}`);
+        await db.del(`friends/${b}`);
+        for (const owner of Object.keys(friends)) if (friends[owner] && friends[owner][b]) await db.del(`friends/${owner}/${b}`);
+        await db.del(`bots/${b}`);
+      }
+      await db.put("meta/bots", { enabled: false, after: 8 });
+      return { ok: true, deleted: bots.length };
+    }
     default: throw new HttpError(400, "unknown action");
   }
 }
