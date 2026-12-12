@@ -1627,12 +1627,26 @@ public class GameView extends View {
     private void drawTableStatic(Canvas c) {
         float railR = (float) (RAIL * sc * 0.55);
 
-        // Mahogany rail with mitred grain, then varnish sheen and bevels.
-        Bitmap wood = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
-        wood.setPixels(Textures.rail(vw, vh, tableLeft, tableTop, tableRight, tableBottom, railR, dp),
-                0, vw, 0, 0, vw, vh);
-        c.drawBitmap(wood, 0, 0, null);
-        wood.recycle();
+        // Mahogany rail with mitred grain, then varnish sheen and bevels. The grain is computed in
+        // the background (it takes a while on a phone); until it's ready the rail is plain wood.
+        boolean texReady = railPx != null && texForW == vw && texForH == vh;
+        if (texReady) {
+            Bitmap wood = Bitmap.createBitmap(railW, railH, Bitmap.Config.ARGB_8888);
+            wood.setPixels(railPx, 0, railW, 0, 0, railW, railH);
+            c.save();
+            c.scale(TEX_SCALE, TEX_SCALE, 0, 0);
+            c.drawBitmap(wood, 0, 0, texPaint);
+            c.restore();
+            wood.recycle();
+        } else {
+            startTextures(railR);
+            fill.setColor(0xFFFFFFFF);
+            fill.setShader(new LinearGradient(0, tableTop, 0, tableBottom,
+                    new int[]{0xFF8A5530, 0xFF6B3E1E, 0xFF4E2B13}, null, Shader.TileMode.CLAMP));
+            c.drawRoundRect(tableLeft, tableTop, tableRight, tableBottom, railR, railR, fill);
+            fill.setShader(null);
+        }
+        fill.setColor(0xFFFFFFFF);
         fill.setShader(new LinearGradient(0, tableTop, 0, tableBottom,
                 new int[]{0x38FFFFFF, 0x00FFFFFF, 0x00000000, 0x30000000},
                 new float[]{0f, 0.06f, 0.9f, 1f}, Shader.TileMode.CLAMP));
@@ -1661,6 +1675,7 @@ public class GameView extends View {
             path.reset();
             path.addCircle(hx, hy, hr * 1.42f, Path.Direction.CW);
             c.clipRect(new RectF(tableLeft, tableTop, tableRight, tableBottom));
+            fill.setColor(0xFFFFFFFF);
             fill.setShader(new RadialGradient(hx - hr * 0.35f, hy - hr * 0.45f, hr * 1.9f,
                     new int[]{0xFF4A3A2C, 0xFF261C14, 0xFF120D09},
                     new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
@@ -1670,6 +1685,8 @@ public class GameView extends View {
             stroke.setStrokeWidth(1.2f * dp);
             c.drawCircle(hx, hy, hr * 1.42f, stroke);
             c.restore();
+
+            fill.setColor(0xFFFFFFFF);
 
             fill.setShader(new RadialGradient(hx, hy, hr * 1.15f,
                     new int[]{0xFF000000, 0xFF050505, 0xFF262626},
@@ -1685,16 +1702,18 @@ public class GameView extends View {
         }
 
         // Cloth: woven texture under a soft overhead light.
-        if (feltShader == null) {
-            int n = 256;
+        if (feltShader == null && feltPx != null) {
+            int n = FELT_TILE;
             Bitmap tile = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
-            tile.setPixels(Textures.feltTile(n), 0, n, 0, 0, n, n);
+            tile.setPixels(feltPx, 0, n, 0, 0, n, n);
             feltShader = new BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
         }
         Path felt = poly(JAW_C, 0, W - JAW_C, 0, W, JAW_C, W, H - JAW_C,
                 W - JAW_C, H, JAW_C, H, 0, H - JAW_C, 0, JAW_C);
-        fill.setShader(feltShader);
+        if (feltShader != null) { fill.setColor(0xFFFFFFFF); fill.setShader(feltShader); }
+        else fill.setColor(0xFF1E7A46);
         c.drawPath(felt, fill);
+        fill.setColor(0xFFFFFFFF);
         fill.setShader(new RadialGradient(sx(W / 2), sy(H / 2), (float) (W * sc * 0.62),
                 new int[]{0x2A6CF0A0, 0x0A40C080, 0x00000000, 0x48000000},
                 new float[]{0f, 0.35f, 0.6f, 1f}, Shader.TileMode.CLAMP));
@@ -1720,7 +1739,8 @@ public class GameView extends View {
         };
         float[][] cushDir = {{0, -1}, {0, -1}, {0, 1}, {0, 1}, {-1, 0}, {1, 0}};
         for (int i = 0; i < cushions.length; i++) {
-            fill.setShader(feltShader);
+            if (feltShader != null) { fill.setColor(0xFFFFFFFF); fill.setShader(feltShader); }
+            else { fill.setShader(null); fill.setColor(0xFF1E7A46); }
             c.drawPath(cushions[i], fill);
             // Nose (next to the cloth) catches light, the back is in shade.
             float nx0, ny0, nx1, ny1;
@@ -1731,6 +1751,7 @@ public class GameView extends View {
                 float x0 = sx(cushDir[i][0] < 0 ? 0 : W);
                 ny0 = 0; ny1 = 0; nx0 = x0; nx1 = x0 + cushDir[i][0] * (float) (t * sc);
             }
+            fill.setColor(0xFFFFFFFF);
             fill.setShader(new LinearGradient(nx0, ny0, nx1, ny1,
                     new int[]{0x1AFFFFFF, 0x30000000, 0x70000000},
                     new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
@@ -1768,11 +1789,47 @@ public class GameView extends View {
 
     private BitmapShader feltShader;
 
+    // Textures are generated off the UI thread, at half resolution for the rail (wood grain is soft).
+    private static final float TEX_SCALE = 2f;
+    private static final int FELT_TILE = 256;
+    private final Paint texPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private int[] railPx, feltPx;
+    private int railW, railH, texForW, texForH;
+    private boolean texBuilding;
+
+    private void startTextures(float railR) {
+        if (texBuilding || vw <= 0 || vh <= 0) return;
+        texBuilding = true;
+        final int w = vw, h = vh;
+        final float k = 1f / TEX_SCALE;
+        final int tw = (int) Math.ceil(w * k), th = (int) Math.ceil(h * k);
+        final float l = tableLeft * k, t = tableTop * k, r = tableRight * k, b = tableBottom * k, cr = railR * k, d = dp * k;
+        final boolean needFelt = feltPx == null;
+        Thread th0 = new Thread(() -> {
+            int[] felt = needFelt ? Textures.feltTile(FELT_TILE) : null;
+            int[] rail = Textures.rail(tw, th, l, t, r, b, cr, d);
+            post(() -> {
+                if (felt != null) feltPx = felt;
+                railPx = rail;
+                railW = tw;
+                railH = th;
+                texForW = w;
+                texForH = h;
+                texBuilding = false;
+                tableBmp = null;   // redraw the table with the textures
+                invalidate();
+            });
+        }, "table-textures");
+        th0.setPriority(Thread.MIN_PRIORITY);
+        th0.start();
+    }
+
     /** A shadow that fades away from the edge on the side (dx, dy) points from. */
     private void shadeStrip(Canvas c, float l, float t, float r, float b, int dx, int dy) {
         float x0 = dx > 0 ? l : r, x1 = dx > 0 ? r : l, y0 = dy > 0 ? t : b, y1 = dy > 0 ? b : t;
         if (dx == 0) { x0 = x1 = l; }
         if (dy == 0) { y0 = y1 = t; }
+        fill.setColor(0xFFFFFFFF);
         fill.setShader(new LinearGradient(x0, y0, x1, y1, 0x58000000, 0x00000000, Shader.TileMode.CLAMP));
         c.drawRect(l, t, r, b, fill);
         fill.setShader(null);
@@ -1786,6 +1843,7 @@ public class GameView extends View {
         path.lineTo(x, y + k);
         path.lineTo(x - k * 0.62f, y);
         path.close();
+        fill.setColor(0xFFFFFFFF);
         fill.setShader(new RadialGradient(x - k * 0.25f, y - k * 0.35f, k * 1.3f,
                 new int[]{0xFFFFFFFF, 0xFFE6DFD0, 0xFFA8B4C0}, new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
         c.drawPath(path, fill);
@@ -2014,6 +2072,7 @@ public class GameView extends View {
         cueSeg(c, 0, 7, 0xFF3D72B8);                 // chalked tip
         cueSeg(c, 7, 24, 0xFFF3EFE3);                // ferrule
         // Maple shaft, warming in tone towards the joint.
+        fill.setColor(0xFFFFFFFF);
         fill.setShader(new LinearGradient(sx(cueAt(24, 0)[0]), sy(cueAt(24, 0)[1]), sx(cueAt(700, 0)[0]), sy(cueAt(700, 0)[1]),
                 0xFFF0DDB4, 0xFFD8B27A, Shader.TileMode.CLAMP));
         c.drawPath(cueQuad(24, 700), fill);
@@ -2058,6 +2117,7 @@ public class GameView extends View {
         for (int k = 0; k < 10; k++) {
             double d0 = len * k / 10, d1 = len * (k + 1) / 10, dm = (d0 + d1) / 2;
             double[] e0 = cueAt(dm, 1), e1 = cueAt(dm, -1);
+            fill.setColor(0xFFFFFFFF);
             fill.setShader(new LinearGradient(sx(e0[0]), sy(e0[1]), sx(e1[0]), sy(e1[1]),
                     new int[]{0x80000000, 0x18000000, 0x60FFFFFF, 0x00FFFFFF, 0x20000000, 0x90000000},
                     new float[]{0f, 0.14f, 0.3f, 0.45f, 0.7f, 1f}, Shader.TileMode.CLAMP));
