@@ -412,7 +412,7 @@ public class GameView extends View {
         holder[0] = new OnlineSession(a, new OnlineSession.Listener() {
             @Override public void onStatus(String t) { post(() -> { if (online == holder[0]) { searchStatus = t; invalidate(); } }); }
             @Override public void onMatched(int me, long seed, int br, String opp, String uid, String md, int score, int botLv) {
-                post(() -> { if (online == holder[0]) onMatched(me, seed, br, opp, uid, md, score, botLv); });
+                post(() -> { if (online == holder[0]) GameView.this.onMatched(me, seed, br, opp, uid, md, score, botLv); });
             }
             @Override public void onMove(int n, Map<String, Object> m) {
                 post(() -> { if (online == holder[0]) { pendingMoves.put(n, m); pumpRemote(); } });
