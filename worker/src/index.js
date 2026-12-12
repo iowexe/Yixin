@@ -670,6 +670,9 @@ async function admin(db, env, body, now) {
 }
 
 import { ADMIN_HTML } from "./admin.js";
+// Wrangler's bundler adds __name(fn, "name") calls inside functions. The admin scripts are sent to
+// the browser via toString(), where that helper doesn't exist, so define a harmless one first.
+const BROWSER_SHIM = "var __name = window.__name || function (f) { return f; };\n";
 import { adminClient } from "./admin-client.js";
 import { replayLib } from "./replay.js";
 import { CUES, CHESTS, DUPLICATE_REFUND, coinsFor, cueById, rollChest } from "./cues.js";
@@ -688,10 +691,10 @@ export async function handle(req, env, fetchImpl = fetch) {
       return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
     }
     if (req.method === "GET" && url.pathname === "/admin/app.js") {
-      return new Response("(" + adminClient.toString() + ")();", { headers: { "content-type": "application/javascript; charset=utf-8" } });
+      return new Response(BROWSER_SHIM + "(" + adminClient.toString() + ")();", { headers: { "content-type": "application/javascript; charset=utf-8" } });
     }
     if (req.method === "GET" && url.pathname === "/admin/replay.js") {
-      return new Response("window.ReplayLib = (" + replayLib.toString() + ")();", { headers: { "content-type": "application/javascript; charset=utf-8" } });
+      return new Response(BROWSER_SHIM + "window.ReplayLib = (" + replayLib.toString() + ")();", { headers: { "content-type": "application/javascript; charset=utf-8" } });
     }
     if (req.method === "GET" && url.pathname === "/") return json({ ok: true, service: "yixin" });
     if (req.method !== "POST") throw new HttpError(405, "POST only");

@@ -225,6 +225,15 @@ check(Object.values(root.codes).every((u) => !botUids.includes(u)), "bot friend 
     try { new Function(await get(path)); } catch (e) { ok = false; console.log("   " + path + ":", e.message); }
     check(ok, path + " has no syntax errors");
   }
+  // Run the replay script the way a browser does, with __name calls like the bundler inserts.
+  {
+    const src = await get("/admin/replay.js");
+    const win = {};
+    let ok = true;
+    try { new Function("window", src.replace(/function replayLib\(\) \{/, "function replayLib() { __name(function x() {}, 'x');"))(win); }
+    catch (e) { ok = false; console.log("   replay.js at runtime:", e.message); }
+    check(ok && win.ReplayLib && typeof win.ReplayLib.World === "function", "replay.js runs in a browser even with bundler helpers");
+  }
 }
 
 // ---------------------------------------------------------------- replay physics = app physics
