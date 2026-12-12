@@ -251,6 +251,22 @@ export function adminClient() {
         case "rnext": if (rp) { rp.all = false; show(rp.i + 1); } break;
         case "rplay": if (rp) { rp.all = false; show(rp.i); play(); } break;
         case "rall": if (rp) { rp.all = true; show(rp.i); play(); } break;
+        case "pWallet": {
+          const r = await api({ action: "wallet", to: $("pcode").value });
+          $("pout").innerHTML = "<b>" + esc(r.name) + "</b> #" + esc(r.code) + " · 金币 " + r.coins + " · 拥有 " + r.cues.length + " 根球杆：" + esc(r.cues.join("、") || "（无）");
+          break;
+        }
+        case "pGiveAll": {
+          if (!confirm("给予这个玩家全部球杆和 " + $("pcoins").value + " 金币？")) return;
+          const r = await api({ action: "giveAll", to: $("pcode").value, coins: Number($("pcoins").value) || 0 });
+          $("pout").textContent = "已给予 " + r.name + "：共 " + r.cues + " 根球杆，金币 " + r.coins;
+          break;
+        }
+        case "pAddCoins": {
+          const r = await api({ action: "addCoins", to: $("pcode").value, amount: Number($("pcoins").value) || 0 });
+          $("pout").textContent = r.name + " 现在有 " + r.coins + " 金币";
+          break;
+        }
         case "mailSend": {
           const to = $("mto").value.trim();
           if (!confirm(to ? "发送给好友码 " + to + "？" : "发送给全体玩家？")) return;

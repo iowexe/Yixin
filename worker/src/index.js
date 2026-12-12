@@ -137,10 +137,38 @@ function cleanName(s) {
   return s;
 }
 
+// ------------------------------------------------------------------ unique names
+// names/{key} -> uid. Names from before this index existed are found through ranks/{uid}/n.
+export const nameKey = (n) => encodeURIComponent(String(n).trim().toLowerCase()).replace(/\./g, "%2E");
+
+async function claimName(db, uid, name, oldName) {
+  const k = nameKey(name);
+  if (/^玩家\d+$/.test(name)) throw new HttpError(409, "这个名字保留给系统使用，换一个吧");
+  const t = await db.getTagged(`names/${k}`);
+  if (t.value && t.value !== uid) throw new HttpError(409, "这个名字已经有人用了，换一个吧");
+  if (!t.value) {
+    const ranks = (await db.get("ranks")) || {};
+    for (const [u, r] of Object.entries(ranks)) {
+      if (u !== uid && r && r.n && nameKey(r.n) === k) throw new HttpError(409, "这个名字已经有人用了，换一个吧");
+    }
+    if (!(await db.putIf(`names/${k}`, uid, t.etag))) throw new HttpError(409, "这个名字已经有人用了，换一个吧");
+  }
+  if (oldName && nameKey(oldName) !== k && (await db.get(`names/${nameKey(oldName)}`)) === uid) {
+    await db.del(`names/${nameKey(oldName)}`);
+  }
+}
+
+/** Frees a name for others when its owner loses it (rename by reports or by an admin). */
+async function releaseName(db, uid, name) {
+  if (name && (await db.get(`names/${nameKey(name)}`)) === uid) await db.del(`names/${nameKey(name)}`);
+}
+
 async function register(db, uid, body, now) {
   const name = cleanName(body.name);
   if (!name) throw new HttpError(400, "名字需要 2 到 12 个字");
   const pub = await db.get(`users/${uid}/public`);
+  if (pub && pub.name === name) return pub;
+  await claimName(db, uid, name, pub && pub.name);
   if (pub) {
     await db.patch(`users/${uid}/public`, { name });
     await db.patch(`ranks/${uid}`, { n: name });
@@ -158,6 +186,61 @@ async function register(db, uid, body, now) {
   await db.put(`users/${uid}/public`, profile);
   await db.put(`ranks/${uid}`, { r: 0, n: name });
   return profile;
+}
+
+// ------------------------------------------------------------------ wallet, shop, chests
+// users/{uid}/wallet = { coins, inv: { cueId: true } }, written only here (compare-and-set).
+async function updateWallet(db, uid, fn) {
+  for (let i = 0; i < 8; i++) {
+    const t = await db.getTagged(`users/${uid}/wallet`);
+    const w = t.value && typeof t.value === "object" ? t.value : {};
+    w.coins = Number(w.coins) || 0;
+    w.inv = w.inv || {};
+    const out = fn(w);
+    if (await db.putIf(`users/${uid}/wallet`, w, t.etag)) return { wallet: w, out };
+  }
+  throw new HttpError(503, "busy, try again");
+}
+
+async function buy(db, uid, body) {
+  const cue = cueById(String(body.cue || ""));
+  if (!cue || cue.source !== "shop") throw new HttpError(400, "这根球杆不能直接购买");
+  const { wallet } = await updateWallet(db, uid, (w) => {
+    if (w.inv[cue.id]) throw new HttpError(409, "你已经有这根球杆了");
+    if (w.coins < cue.price) throw new HttpError(402, "金币不够");
+    w.coins -= cue.price;
+    w.inv[cue.id] = true;
+  });
+  return { ok: true, cue: cue.id, coins: wallet.coins };
+}
+
+const secureRandom = () => crypto.getRandomValues(new Uint32Array(1))[0] / 4294967296;
+
+async function openChest(db, uid, body, rand = secureRandom) {
+  const id = String(body.chest || "");
+  const chest = CHESTS[id];
+  if (!chest) throw new HttpError(400, "没有这种宝箱");
+  const cue = rollChest(chest, rand);
+  const { wallet, out } = await updateWallet(db, uid, (w) => {
+    if (w.coins < chest.price) throw new HttpError(402, "金币不够");
+    w.coins -= chest.price;
+    if (w.inv[cue.id]) {
+      w.coins += DUPLICATE_REFUND[cue.rarity];
+      return { duplicate: true, refund: DUPLICATE_REFUND[cue.rarity] };
+    }
+    w.inv[cue.id] = true;
+    return { duplicate: false, refund: 0 };
+  });
+  return { ok: true, cue: cue.id, rarity: cue.rarity, ...out, coins: wallet.coins };
+}
+
+async function findPlayer(db, to) {
+  to = String(to || "").trim();
+  let uid = to;
+  if (/^\d{6}$/.test(to)) uid = await db.get(`codes/${to}`);
+  const pub = uid ? await db.get(`users/${uid}/public`) : null;
+  if (!pub) throw new HttpError(404, "找不到这个玩家");
+  return { uid, pub };
 }
 
 async function checkVersion(db, appVersion) {
@@ -363,6 +446,10 @@ async function apply(db, room, rep, now) {
     }
     await db.patch(`users/${seats[i]}/public`, upd);
     if (ranked) await db.patch(`ranks/${seats[i]}`, { r: upd.r });
+    const coins = coinsFor(room.mode, win, rep.stats[i].pots);
+    res.coins = res.coins || [0, 0];
+    res.coins[i] = coins;
+    await updateWallet(db, seats[i], (w) => { w.coins += coins; });
   }
   return res;
 }
@@ -382,6 +469,7 @@ async function report(db, uid, body, now) {
     const pub = await db.get(`users/${target}/public`);
     if (pub) {
       const name = "玩家" + pub.code;
+      await releaseName(db, target, pub.name);
       await db.patch(`users/${target}/public`, { name });
       await db.patch(`ranks/${target}`, { n: name });
       action = "name_reset";
@@ -439,6 +527,25 @@ async function admin(db, env, body, now) {
       }
       return { players: out, flags, reporters };
     }
+    case "giveAll": {
+      const { uid, pub } = await findPlayer(db, body.to);
+      const { wallet } = await updateWallet(db, uid, (w) => {
+        for (const c of CUES) w.inv[c.id] = true;
+        w.coins += Math.max(0, Math.round(Number(body.coins) || 0));
+      });
+      return { ok: true, name: pub.name, coins: wallet.coins, cues: Object.keys(wallet.inv).length };
+    }
+    case "addCoins": {
+      const { uid, pub } = await findPlayer(db, body.to);
+      const n = Math.round(Number(body.amount) || 0);
+      const { wallet } = await updateWallet(db, uid, (w) => { w.coins = Math.max(0, w.coins + n); });
+      return { ok: true, name: pub.name, coins: wallet.coins };
+    }
+    case "wallet": {
+      const { uid, pub } = await findPlayer(db, body.to);
+      const w = (await db.get(`users/${uid}/wallet`)) || {};
+      return { ok: true, name: pub.name, code: pub.code, coins: w.coins || 0, cues: Object.keys(w.inv || {}) };
+    }
     case "room": {
       const id = String(body.room || "");
       if (!/^[a-z0-9]{6,20}$/.test(id)) throw new HttpError(400, "bad room");
@@ -487,6 +594,7 @@ async function admin(db, env, body, now) {
     case "resetName": {
       const pub = await db.get(`users/${target}/public`);
       if (!pub) return { ok: false };
+      await releaseName(db, target, pub.name);
       await db.patch(`users/${target}/public`, { name: "玩家" + pub.code });
       await db.patch(`ranks/${target}`, { n: "玩家" + pub.code });
       return { ok: true };
@@ -546,6 +654,7 @@ async function admin(db, env, body, now) {
       for (const b of bots) {
         const p = await db.get(`users/${b}/public`);
         if (p && p.code) await db.del(`codes/${p.code}`);
+        if (p && p.name && (await db.get(`names/${nameKey(p.name)}`)) === b) await db.del(`names/${nameKey(p.name)}`);
         await db.del(`users/${b}`);
         await db.del(`ranks/${b}`);
         await db.del(`friendReq/${b}`);
@@ -563,6 +672,7 @@ async function admin(db, env, body, now) {
 import { ADMIN_HTML } from "./admin.js";
 import { adminClient } from "./admin-client.js";
 import { replayLib } from "./replay.js";
+import { CUES, CHESTS, DUPLICATE_REFUND, coinsFor, cueById, rollChest } from "./cues.js";
 
 // ------------------------------------------------------------------ entry
 
@@ -599,6 +709,8 @@ export async function handle(req, env, fetchImpl = fetch) {
       case "/cancel": return json(await cancel(db, uid, body));
       case "/result": return json(await result(db, uid, body, now));
       case "/report": return json(await report(db, uid, body, now));
+      case "/buy": return json(await buy(db, uid, body));
+      case "/chest": return json(await openChest(db, uid, body, env.TEST_RANDOM ? env.TEST_RANDOM : undefined));
       default: throw new HttpError(404, "not found");
     }
   } catch (e) {

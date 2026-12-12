@@ -73,7 +73,7 @@ check(r.status === 400, "one-letter name rejected");
 r = await call("uAAAAAAAAAAA", "/register", { name: "  阿明  " });
 check(r.status === 200 && r.body.name === "阿明" && r.body.code === "100001", "register gets a friend code");
 const users = ["uBBBBBBBBBBB", "uCCCCCCCCCCC", "uDDDDDDDDDDD", "uEEEEEEEEEEE", "uFFFFFFFFFFF"];
-await Promise.all(users.map((u, i) => call(u, "/register", { name: "玩家" + i })));
+await Promise.all(users.map((u, i) => call(u, "/register", { name: "选手" + i })));
 const codes = new Set(Object.values(root.users).map((x) => x.public.code));
 check(codes.size === 6, "6 unique friend codes under concurrent sign-ups");
 r = await call("uAAAAAAAAAAA", "/register", { name: "阿明二号" });
@@ -267,6 +267,89 @@ check(Object.values(root.codes).every((u) => !botUids.includes(u)), "bot friend 
   check(r.room && r.room.moves.m0.p === 1, "admin can load a room for replay");
   r = await adminCall({ key: "nope", action: "room", room: "abcdef123456" });
   check(!!r.error, "room needs the admin key");
+}
+
+// ---------------------------------------------------------------- unique names
+{
+  await call("uAAAAAAAAAAA", "/register", { name: "阿明二号" });
+  let r = await call("uCCCCCCCCCCC", "/register", { name: "阿明二号" });
+  check(r.status === 409 && root.users.uCCCCCCCCCCC.public.name !== "阿明二号", "a name in use can't be taken");
+  r = await call("uCCCCCCCCCCC", "/register", { name: "阿明二號 " });
+  check(r.status === 200, "a different name is fine");
+  r = await call("uDDDDDDDDDDD", "/register", { name: "玩家123456" });
+  check(r.status === 409, "system-style names are reserved");
+  await call("uAAAAAAAAAAA", "/register", { name: "阿明三号" });
+  r = await call("uDDDDDDDDDDD", "/register", { name: "阿明二号" });
+  check(r.status === 200, "an old name is released after a rename");
+  await adminCall({ key: env.ADMIN_KEY, action: "resetName", target: "uDDDDDDDDDDD" });
+  r = await call("uFFFFFFFFFFF", "/register", { name: "阿明二号" });
+  check(r.status === 200, "a name reset by the admin is released");
+  root.ranks.uLEGACY00000 = { r: 0, n: "老玩家" };
+  r = await call("uEEEEEEEEEEE", "/register", { name: "老玩家" });
+  check(r.status === 409, "names from before the index are protected too");
+  r = await call("uEEEEEEEEEEE", "/register", { name: "ABC" });
+  const r2 = await call("uDDDDDDDDDDD", "/register", { name: "abc" });
+  check(r.status === 200 && r2.status === 409, "names are compared ignoring case");
+}
+
+// ---------------------------------------------------------------- shop, chests, coins
+{
+  const { CUES, CHESTS, chestPool, rollChest } = await import("../src/cues.js");
+  // The app's catalogue must list exactly the server's cues.
+  const java = await (await import("node:fs/promises")).readFile(new URL("../../app/src/main/java/com/iowexe/yixin/game/Cues.java", import.meta.url), "utf8");
+  const javaIds = [...java.matchAll(/cue\("([a-z]+)"/g)].map((m) => m[1]);
+  check(javaIds.length === CUES.length && CUES.every((c) => javaIds.includes(c.id)), `app and server list the same ${CUES.length} cues`);
+  const srcName = { pass: "PASS", shop: "SHOP", chest: "CHEST" };
+  const javaCues = Object.fromEntries([...java.matchAll(/cue\("([a-z]+)", "[^"]+", (\d), (PASS|SHOP|CHEST), (\d+)/g)].map((m) => [m[1], m]));
+  check(CUES.every((c) => { const j = javaCues[c.id]; return j && +j[2] === c.rarity && j[3] === srcName[c.source] && +j[4] === (c.level || c.price || 0); }),
+    "app and server agree on each cue's rarity, source, level and price");
+  const jp = java.match(/CHEST_PRICES = \{([^}]+)\}/)[1].split(",").map(Number);
+  const jo = [...java.match(/CHEST_ODDS = \{(.+)\};/)[1].matchAll(/\{([^}]+)\}/g)].map((m) => m[1].split(",").map(Number));
+  check(jp[0] === CHESTS.basic.price && jp[1] === CHESTS.gold.price && JSON.stringify(jo) === JSON.stringify([CHESTS.basic.odds, CHESTS.gold.odds]),
+    "odds and prices shown in the app match the server");
+  for (const [id, c] of Object.entries(CHESTS)) check(c.odds.reduce((a, b) => a + b, 0) === 100, `${id} chest odds add up to 100%`);
+  // Odds really follow the table.
+  let seed = 7; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const n = 20000, hits = [0, 0, 0, 0, 0];
+  for (let i = 0; i < n; i++) hits[rollChest(CHESTS.gold, rnd).rarity]++;
+  check(hits.every((h, k) => Math.abs(h / n * 100 - CHESTS.gold.odds[k]) < 1.2), "gold chest odds as published (" + hits.map((h) => (h / n * 100).toFixed(1)).join("/") + ")");
+
+  const me = "uBBBBBBBBBBB";
+  let r = await call(me, "/buy", { cue: "sakura" });
+  check(r.status === 402, "can't buy without coins");
+  const code = root.users[me].public.code;
+  r = await adminCall({ key: env.ADMIN_KEY, action: "addCoins", to: code, amount: 1000 });
+  check(r.coins >= 1000, "admin adds coins");
+  const before = root.users[me].wallet.coins;
+  r = await call(me, "/buy", { cue: "sakura" });
+  check(r.status === 200 && root.users[me].wallet.inv.sakura && root.users[me].wallet.coins === before - 400, "buy a shop cue");
+  r = await call(me, "/buy", { cue: "sakura" });
+  check(r.status === 409, "can't buy the same cue twice");
+  r = await call(me, "/buy", { cue: "galaxy" });
+  check(r.status === 400, "chest-only cues can't be bought");
+  r = await call(me, "/buy", { cue: "dragon" });
+  check(r.status === 400, "pass cues can't be bought");
+
+  env.TEST_RANDOM = () => 0.999;   // top of the table: the rarest result
+  const c0 = root.users[me].wallet.coins;
+  r = await call(me, "/chest", { chest: "basic" });
+  check(r.status === 200 && r.body.rarity === 3 && root.users[me].wallet.inv[r.body.cue] && root.users[me].wallet.coins === c0 - 300, "basic chest gives a legendary at most");
+  const got = r.body.cue;
+  r = await call(me, "/chest", { chest: "basic" });
+  if (r.body.cue === got) check(r.body.duplicate && r.body.refund === 1000, "duplicate refunds coins");
+  delete env.TEST_RANDOM;
+  root.users[me].wallet.coins = 100;
+  r = await call(me, "/chest", { chest: "gold" });
+  check(r.status === 402, "not enough coins for a chest");
+  check(chestPool(0).length === 4 && chestPool(4).length === 3, "chest pools: 4 common, 3 mythic");
+
+  // Clients can't write coins: the rules keep users/* server-only.
+  const rules = JSON.parse(await (await import("node:fs/promises")).readFile(new URL("../database.rules.json", import.meta.url), "utf8"));
+  check(rules.rules.users.$uid[".write"] === false && !rules.rules.users[".write"], "players can't write their wallet");
+  check(Object.values(root.users).some((u) => u.wallet && u.wallet.coins > 0 && !(u.wallet.inv || {}).sakura), "finished games paid out coins");
+
+  r = await adminCall({ key: env.ADMIN_KEY, action: "giveAll", to: code, coins: 5000 });
+  check(r.ok && Object.keys(root.users[me].wallet.inv).length === CUES.length && root.users[me].wallet.coins >= 5000, "admin gives every cue");
 }
 
 console.log(failures ? `\n${failures} FAILED` : "\nall server tests passed");

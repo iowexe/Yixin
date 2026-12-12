@@ -124,7 +124,8 @@ public class GameView extends View {
 
     private final Sfx sfx;
     private Cues.Cue myCue = Cues.ALL[0], remoteCue = Cues.ALL[0];
-    private int oppLevel;
+    private Account.Profile oppProfile;
+    private boolean cueAnimating;
     // Settings
     private boolean soundOn = true, powerRight, showRail = true;
     private int volume = 80, fineSens = 50;
@@ -350,13 +351,18 @@ public class GameView extends View {
     private String accountError;
 
     private void askName(boolean rename) {
+        askName(rename, null);
+    }
+
+    /** problem: why the last name was refused (taken, reserved...), shown as the title. */
+    private void askName(boolean rename, String problem) {
         final android.widget.EditText input = new android.widget.EditText(getContext());
         input.setSingleLine(true);
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(12)});
         input.setText(prefs.getString("name", ""));
         input.setHint("2 到 12 个字");
         android.app.AlertDialog.Builder d = new android.app.AlertDialog.Builder(getContext())
-                .setTitle(rename ? "修改名字" : "欢迎！请输入你的名字")
+                .setTitle(problem != null ? problem : rename ? "修改名字" : "欢迎！请输入你的名字")
                 .setView(input)
                 .setPositiveButton("确定", (dlg, w) -> {
                     String name = input.getText().toString().trim();
@@ -364,13 +370,17 @@ public class GameView extends View {
                         post(() -> askName(rename));
                         return;
                     }
-                    prefs.edit().putString("name", name).apply();
                     final Account a = account();
-                    if (a == null) return;
+                    if (a == null) { prefs.edit().putString("name", name).apply(); return; }
                     new Thread(() -> {
                         try {
                             a.register(name);
+                            prefs.edit().putString("name", name).apply();
                             post(() -> { accountError = null; invalidate(); });
+                        } catch (com.iowexe.yixin.net.FirebaseBackend.HttpError e) {
+                            String msg = e.getMessage().replaceFirst("^HTTP \\d+: ", "");
+                            if (e.code == 409 || e.code == 400) post(() -> askName(rename, msg));
+                            else post(() -> { accountError = msg; invalidate(); });
                         } catch (Exception e) {
                             post(() -> { accountError = e.getMessage(); invalidate(); });
                         }
@@ -487,11 +497,11 @@ public class GameView extends View {
         botGame = botLv > 0;
         botLevel = Math.max(1, Math.min(5, botLv));
         remoteCue = Cues.ALL[0];
-        oppLevel = 0;
+        oppProfile = null;
         final Account acc = account();
         if (acc != null && uid != null) {
             new Thread(() -> {
-                try { final Account.Profile op = acc.load(uid); if (op != null) post(() -> oppLevel = op.level); }
+                try { final Account.Profile op = acc.load(uid); if (op != null) post(() -> oppProfile = op); }
                 catch (Exception ignored) { }
             }).start();
         }
@@ -574,7 +584,7 @@ public class GameView extends View {
                 String cueId = Json.str(m.get("cue"));
                 remoteCue = Cues.byId(cueId);
                 if ((cueId != null && !Cues.known(cueId))
-                        || (oppLevel > 0 && remoteCue.level > oppLevel)
+                        || (oppProfile != null && !owns(oppProfile, remoteCue))
                         || s.power > remoteCue.maxPower() + 1e-6
                         || Math.hypot(s.spinX, s.spinY) > remoteCue.maxSpin() * Math.sqrt(2) + 1e-6) {
                     mismatches++;
@@ -647,8 +657,10 @@ public class GameView extends View {
                 int me = myLastSeat;
                 int d = delta != null ? (int) Json.num(delta.get(me), 0) : 0;
                 int x = xp != null ? (int) Json.num(xp.get(me), 0) : 0;
+                java.util.List<?> coins = res.get("coins") instanceof java.util.List ? (java.util.List<?>) res.get("coins") : null;
+                int cn = coins != null ? (int) Json.num(coins.get(me), 0) : 0;
                 resultText = ("ranked".equals(Json.str(res.get("mode"))) ? "排名分 " + (d >= 0 ? "+" : "") + d + "   " : "")
-                        + "经验 +" + x;
+                        + "经验 +" + x + (cn > 0 ? "   金币 +" + cn : "");
             }
         }
         refreshMe();
@@ -763,6 +775,7 @@ public class GameView extends View {
     private void shoot() {
         shotCalled = game.targetIsEight(0) ? currentCall() : -1;
         shooter = game.current;
+        if (!ownsCue(myCue)) myCue = Cues.ALL[0];
         // The cue sets the real power and spin range: the bar and the spin picker are fractions of it.
         double effP = power * myCue.maxPower(), effX = spinX * myCue.maxSpin(), effY = spinY * myCue.maxSpin();
         if (onlineGame && online != null) {
@@ -972,6 +985,7 @@ public class GameView extends View {
 
     @Override
     protected void onDraw(Canvas c) {
+        cueAnimating = false;
         update();
         c.drawColor(0xFF15171C);
         if (screen == MENU) {
@@ -993,7 +1007,7 @@ public class GameView extends View {
         }
         if (searching) drawSearching(c);
         if (updateRequired) drawUpdate(c);
-        if (needsFrame()) postInvalidateOnAnimation();
+        if (needsFrame() || cueAnimating) postInvalidateOnAnimation();
         else if (searching) postInvalidateDelayed(300);
     }
 
@@ -1032,6 +1046,13 @@ public class GameView extends View {
         String nm = displayName();
         c.drawText(nm, bx + br + 10 * dp, by + text.getTextSize() * 0.35f, text);
         meBtn.set(0, 0, bx + br + 14 * dp + text.measureText(nm), by + br + 6 * dp);
+        if (p != null) {
+            float coinX = meBtn.right + 18 * dp;
+            drawCoin(c, coinX, by, vh * 0.022f);
+            text.setTextSize(vh * 0.04f);
+            text.setColor(0xFFFFD54F);
+            c.drawText(String.valueOf(p.coins), coinX + vh * 0.035f, by + text.getTextSize() * 0.35f, text);
+        }
         text.setTextAlign(Paint.Align.CENTER);
 
         // Rank, top centre
@@ -1096,6 +1117,8 @@ public class GameView extends View {
         button(c, invBtn, "库存", 0xFF2A2F3A, 0xFF70A0E0);
         passBtn.set(invBtn.left - 10 * dp - vw * 0.1f, gearBtn.top, invBtn.left - 10 * dp, gearBtn.bottom);
         button(c, passBtn, "通行证", 0xFF3A2F12, 0xFFFFC94D);
+        shopBtn.set(passBtn.left - 10 * dp - vw * 0.085f, gearBtn.top, passBtn.left - 10 * dp, gearBtn.bottom);
+        button(c, shopBtn, "商店", 0xFF12303A, 0xFF4DD0E1);
         if (newUnlocks() > 0) badge(c, invBtn.right - 4 * dp, invBtn.top + 4 * dp, newUnlocks());
 
         friendsBtn.set(vw - 14 * dp - vw * 0.12f, vh * 0.86f, vw - 14 * dp, vh * 0.96f);
@@ -1138,7 +1161,7 @@ public class GameView extends View {
 
     // ---------------------------------------------------------------- overlays
 
-    private static final int OV_NONE = 0, OV_PROFILE = 1, OV_BOARD = 2, OV_FRIENDS = 3, OV_SETTINGS = 4, OV_MAIL = 5, OV_CUES = 6, OV_PASS = 7;
+    private static final int OV_NONE = 0, OV_PROFILE = 1, OV_BOARD = 2, OV_FRIENDS = 3, OV_SETTINGS = 4, OV_MAIL = 5, OV_CUES = 6, OV_PASS = 7, OV_SHOP = 8;
     private int overlay = OV_NONE;
     private Account.Profile shown;
     private boolean shownIsMe, shownIsFriend;
@@ -1210,7 +1233,7 @@ public class GameView extends View {
     // ---------------------------------------------------------------- cues and level pass
     private static final int CUES_PER_PAGE = 6, PASS_PER_PAGE = 6;
     private int cuePage, passPage;
-    private final RectF invBtn = new RectF(), passBtn = new RectF(), cueBtn = new RectF();
+    private final RectF invBtn = new RectF(), passBtn = new RectF(), cueBtn = new RectF(), shopBtn = new RectF();
 
     private int myLevel() {
         Account.Profile p = me();
@@ -1220,7 +1243,7 @@ public class GameView extends View {
     /** Cues unlocked since the inventory was last opened. */
     private int newUnlocks() {
         int seen = prefs.getInt("cuesSeenLevel", 1), lv = myLevel(), n = 0;
-        for (Cues.Cue cv : Cues.ALL) if (cv.level > seen && cv.level <= lv) n++;
+        for (Cues.Cue cv : PASS_CUES) if (cv.level > seen && cv.level <= lv) n++;
         return n;
     }
 
@@ -1236,8 +1259,8 @@ public class GameView extends View {
     /** The first pass reward not yet unlocked (or the last one). */
     private int passIndexForLevel() {
         int lv = myLevel();
-        for (int i = 0; i < Cues.ALL.length; i++) if (Cues.ALL[i].level > lv) return i;
-        return Cues.ALL.length - 1;
+        for (int i = 0; i < PASS_CUES.length; i++) if (PASS_CUES[i].level > lv) return i;
+        return PASS_CUES.length - 1;
     }
 
     private static int xpFor(int lv) { return 100 + 25 * (lv - 1); }
@@ -1289,13 +1312,13 @@ public class GameView extends View {
             int i = cuePage * CUES_PER_PAGE + k;
             if (i >= Cues.ALL.length) break;
             Cues.Cue cv = Cues.ALL[i];
-            boolean owned = lv >= cv.level, using = cv == myCue;
+            boolean owned = ownsCue(cv), using = cv == myCue;
             float cx0 = left + (k % 3) * (cw + gap), cy0 = top + (k / 3) * (ch + gap);
             RectF card = new RectF(cx0, cy0, cx0 + cw, cy0 + ch);
             fill.setShader(null);
             fill.setColor(using ? 0xFF1F3A2A : 0xFF262A33);
             c.drawRoundRect(card, 10 * dp, 10 * dp, fill);
-            stroke.setColor(using ? 0xFF6FE39B : owned ? 0xFF444B5A : 0xFF33373F);
+            stroke.setColor(using ? 0xFF6FE39B : owned ? Cues.RARITY_COLOR[cv.rarity] : 0xFF33373F);
             stroke.setStrokeWidth(2 * dp);
             c.drawRoundRect(card, 10 * dp, 10 * dp, stroke);
             float pad = cw * 0.06f;
@@ -1306,16 +1329,21 @@ public class GameView extends View {
             text.setTextAlign(Paint.Align.RIGHT);
             text.setTextSize(vh * 0.027f);
             text.setColor(using ? 0xFF6FE39B : owned ? 0xFF9AA3B5 : 0xFFFFC94D);
-            c.drawText(using ? "使用中" : owned ? "点击装备" : "Lv " + cv.level + " 解锁", cx0 + cw - pad, cy0 + ch * 0.17f, text);
-            drawCuePreview(c, cv, cx0 + pad, cy0 + ch * 0.32f, cw - 2 * pad);
+            c.drawText(using ? "使用中" : owned ? "点击装备" : cv.source == Cues.PASS ? "Lv " + cv.level + " 解锁"
+                    : cv.source == Cues.SHOP ? "商店 " + cv.price + " 金币" : "宝箱获得", cx0 + cw - pad, cy0 + ch * 0.17f, text);
+            text.setTextAlign(Paint.Align.LEFT);
+            text.setColor(Cues.RARITY_COLOR[cv.rarity]);
+            text.setTextSize(vh * 0.024f);
+            c.drawText(Cues.RARITY[cv.rarity] + (cv.animated() ? " · 动态" : ""), cx0 + pad, cy0 + ch * 0.27f, text);
+            drawCuePreview(c, cv, cx0 + pad, cy0 + ch * 0.38f, cw - 2 * pad);
             if (!owned) {
                 fill.setShader(null);
-                fill.setColor(0x99262A33);
-                c.drawRect(cx0 + pad * 0.5f, cy0 + ch * 0.25f, cx0 + cw - pad * 0.5f, cy0 + ch * 0.4f, fill);
+                fill.setColor(0x88262A33);
+                c.drawRect(cx0 + pad * 0.5f, cy0 + ch * 0.31f, cx0 + cw - pad * 0.5f, cy0 + ch * 0.45f, fill);
             }
             float sw = cw - 2 * pad;
-            statBar(c, "力量", cv.force, cx0 + pad, cy0 + ch * 0.58f, sw, owned ? 0xFFFF8A65 : 0xFF555B66);
-            statBar(c, "瞄准", cv.aim, cx0 + pad, cy0 + ch * 0.74f, sw, owned ? 0xFF70A0E0 : 0xFF555B66);
+            statBar(c, "力量", cv.force, cx0 + pad, cy0 + ch * 0.62f, sw, owned ? 0xFFFF8A65 : 0xFF555B66);
+            statBar(c, "瞄准", cv.aim, cx0 + pad, cy0 + ch * 0.76f, sw, owned ? 0xFF70A0E0 : 0xFF555B66);
             statBar(c, "旋转", cv.spin, cx0 + pad, cy0 + ch * 0.9f, sw, owned ? 0xFFB39DDB : 0xFF555B66);
             ovRows.add(card);
         }
@@ -1324,9 +1352,28 @@ public class GameView extends View {
     }
 
     private int unlockedCount() {
-        int n = 0, lv = myLevel();
-        for (Cues.Cue cv : Cues.ALL) if (lv >= cv.level) n++;
+        int n = 0;
+        for (Cues.Cue cv : Cues.ALL) if (ownsCue(cv)) n++;
         return n;
+    }
+
+    /** Level pass cues come from the level; the rest must be in the server-kept wallet. */
+    private static boolean owns(Account.Profile p, Cues.Cue cv) {
+        if (cv.source == Cues.PASS && p.level >= cv.level) return true;
+        return p.inv.contains(cv.id);
+    }
+
+    private boolean ownsCue(Cues.Cue cv) {
+        Account.Profile p = me();
+        if (p == null) return cv == myCue || cv == Cues.ALL[0];   // not signed in yet: keep the saved choice
+        return owns(p, cv);
+    }
+
+    private static final Cues.Cue[] PASS_CUES;
+    static {
+        java.util.List<Cues.Cue> l = new java.util.ArrayList<>();
+        for (Cues.Cue cv : Cues.ALL) if (cv.source == Cues.PASS) l.add(cv);
+        PASS_CUES = l.toArray(new Cues.Cue[0]);
     }
 
     private void pager(Canvas c, int page, int pages) {
@@ -1375,8 +1422,8 @@ public class GameView extends View {
         float rowH = vh * 0.093f, ry = y + vh * 0.075f;
         for (int k = 0; k < PASS_PER_PAGE; k++) {
             int i = passPage * PASS_PER_PAGE + k;
-            if (i >= Cues.ALL.length) break;
-            Cues.Cue cv = Cues.ALL[i];
+            if (i >= PASS_CUES.length) break;
+            Cues.Cue cv = PASS_CUES[i];
             boolean owned = lv >= cv.level;
             RectF row = new RectF(left - 6 * dp, ry, right + 6 * dp, ry + rowH - 8 * dp);
             fill.setShader(null);
@@ -1405,8 +1452,263 @@ public class GameView extends View {
             text.setTextAlign(Paint.Align.CENTER);
             ry += rowH;
         }
-        pager(c, passPage, (Cues.ALL.length + PASS_PER_PAGE - 1) / PASS_PER_PAGE);
+        pager(c, passPage, (PASS_CUES.length + PASS_PER_PAGE - 1) / PASS_PER_PAGE);
         text.setTextAlign(Paint.Align.CENTER);
+    }
+
+    // ---------------------------------------------------------------- shop
+    private int shopTab;
+    private boolean chestOpening;
+    private Map<String, Object> chestResult;
+    private long chestAt;
+    private final RectF[] shopTabs = {new RectF(), new RectF()};
+    private static final Cues.Cue[] SHOP_CUES;
+    static {
+        java.util.List<Cues.Cue> l = new java.util.ArrayList<>();
+        for (Cues.Cue cv : Cues.ALL) if (cv.source == Cues.SHOP) l.add(cv);
+        SHOP_CUES = l.toArray(new Cues.Cue[0]);
+    }
+
+    private void openShop(int tab) {
+        overlay = OV_SHOP;
+        shopTab = tab;
+        overlayStatus = null;
+        chestResult = null;
+        refreshMe();
+    }
+
+    private boolean revealDone() {
+        return (System.nanoTime() - chestAt) / 1e9 > 1.6;
+    }
+
+    private void shopTouch(float x, float y, final Account a) {
+        for (int i = 0; i < 2; i++) if (tap(shopTabs[i], x, y)) { shopTab = i; overlayStatus = null; return; }
+        Account.Profile p = me();
+        for (int i = 0; i < ovRows.size(); i++) {
+            if (!tap(ovRows.get(i), x, y)) continue;
+            if (shopTab == 0) {
+                final Cues.Cue cv = SHOP_CUES[i];
+                if (p != null && p.inv.contains(cv.id)) { overlayStatus = "你已经有 " + cv.name + " 了"; return; }
+                if (p != null && p.coins < cv.price) { overlayStatus = "金币不够：需要 " + cv.price + "，你有 " + p.coins; return; }
+                new android.app.AlertDialog.Builder(getContext())
+                        .setTitle("购买 " + cv.name)
+                        .setMessage("花费 " + cv.price + " 金币购买 " + cv.name + "（" + Cues.RARITY[cv.rarity] + "）？")
+                        .setPositiveButton("购买", (d, w) -> load(io(() -> {
+                            a.buy(cv.id);
+                            post(() -> overlayStatus = "已购买 " + cv.name + "，到库存装备它");
+                        })))
+                        .setNegativeButton("取消", null)
+                        .show();
+            } else {
+                final int k = i;
+                if (p != null && p.coins < Cues.CHEST_PRICES[k]) { overlayStatus = "金币不够：需要 " + Cues.CHEST_PRICES[k] + "，你有 " + p.coins; return; }
+                chestOpening = true;
+                chestAt = System.nanoTime();
+                final int which = k;
+                new Thread(() -> {
+                    try {
+                        final Map<String, Object> r = a.openChest(Cues.CHEST_IDS[which]);
+                        r.put("chest", (double) which);
+                        // Let the box shake for a moment before the reveal.
+                        long wait = 900 - (System.nanoTime() - chestAt) / 1_000_000;
+                        if (wait > 0) Thread.sleep(wait);
+                        post(() -> { chestOpening = false; chestResult = r; chestAt = System.nanoTime(); invalidate(); });
+                    } catch (Exception e) {
+                        post(() -> { chestOpening = false; overlayStatus = e.getMessage(); invalidate(); });
+                    }
+                }).start();
+            }
+            return;
+        }
+    }
+
+    private void drawCoin(Canvas c, float cx, float cy, float r) {
+        fill.setColor(0xFFFFFFFF);
+        fill.setShader(new RadialGradient(cx - r * 0.3f, cy - r * 0.3f, r * 1.4f, 0xFFFFF1A0, 0xFFE0A010, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, r, fill);
+        fill.setShader(null);
+        stroke.setColor(0xFFB07A08);
+        stroke.setStrokeWidth(Math.max(1, r * 0.14f));
+        c.drawCircle(cx, cy, r * 0.68f, stroke);
+    }
+
+    /** A treasure chest; gold chests glow. shake 0..1 rattles the lid. */
+    private void drawChest(Canvas c, int kind, float cx, float cy, float w, float shake) {
+        float h = w * 0.72f, jitter = shake > 0 ? (float) Math.sin(System.nanoTime() / 2.5e7) * w * 0.03f * shake : 0;
+        int body = kind == 1 ? 0xFFC8901E : 0xFF7A4A22, band = kind == 1 ? 0xFFFFF0A0 : 0xFFB0B4BA;
+        if (kind == 1) {
+            float pulse = 0.6f + 0.4f * (float) Math.sin(System.nanoTime() / 3e8);
+            fill.setColor(0xFFFFFFFF);
+            fill.setShader(new RadialGradient(cx, cy, w * 0.95f, (((int) (0x70 * pulse)) << 24) | 0xFFD54F, 0x00FFD54F, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, w * 0.95f, fill);
+            fill.setShader(null);
+            cueAnimating = true;
+        }
+        if (shake > 0) cueAnimating = true;
+        c.save();
+        c.translate(jitter, 0);
+        fill.setColor(body);
+        c.drawRoundRect(cx - w / 2, cy - h * 0.1f, cx + w / 2, cy + h / 2, w * 0.06f, w * 0.06f, fill);
+        float lidLift = shake * w * 0.05f;
+        fill.setColor(kind == 1 ? 0xFFE0A830 : 0xFF8E5A2C);
+        c.drawRoundRect(cx - w / 2, cy - h / 2 - lidLift, cx + w / 2, cy - h * 0.06f - lidLift, w * 0.12f, w * 0.12f, fill);
+        fill.setColor(band);
+        c.drawRect(cx - w * 0.06f, cy - h / 2 - lidLift, cx + w * 0.06f, cy + h / 2, fill);
+        c.drawRect(cx - w / 2, cy - h * 0.12f, cx + w / 2, cy - h * 0.04f, fill);
+        fill.setColor(0xFF2A1A0A);
+        c.drawCircle(cx, cy + h * 0.06f, w * 0.05f, fill);
+        c.restore();
+    }
+
+    private void drawShop(Canvas c, float left, float right, float y) {
+        Account.Profile p = me();
+        text.setTextAlign(Paint.Align.LEFT);
+        text.setColor(0xFF4DD0E1);
+        text.setTextSize(vh * 0.055f);
+        c.drawText("商店", left, y, text);
+        drawCoin(c, left + vw * 0.085f, y - vh * 0.016f, vh * 0.022f);
+        text.setColor(0xFFFFD54F);
+        text.setTextSize(vh * 0.042f);
+        c.drawText(p != null ? String.valueOf(p.coins) : "—", left + vw * 0.085f + vh * 0.035f, y, text);
+        text.setTextAlign(Paint.Align.CENTER);
+        String[] tabs = {"球杆", "宝箱"};
+        for (int i = 0; i < 2; i++) {
+            float tw = vw * 0.09f, tx = right - vh * 0.13f - (2 - i) * (tw + 8 * dp);
+            shopTabs[i].set(tx, y - vh * 0.06f, tx + tw, y + vh * 0.02f);
+            button(c, shopTabs[i], tabs[i], shopTab == i ? 0xFF12303A : 0xFF2A2F3A, shopTab == i ? 0xFF4DD0E1 : 0xFF444B5A);
+        }
+        float top = y + vh * 0.05f, bottom = ovPanel.bottom - vh * 0.1f;
+        if (shopTab == 0) {
+            float gap = vw * 0.012f, cw = (right - left - gap) / 2, ch = (bottom - top - gap) / 2;
+            for (int k = 0; k < SHOP_CUES.length && k < 4; k++) {
+                Cues.Cue cv = SHOP_CUES[k];
+                boolean owned = p != null && p.inv.contains(cv.id);
+                float x0 = left + (k % 2) * (cw + gap), y0 = top + (k / 2) * (ch + gap);
+                RectF card = new RectF(x0, y0, x0 + cw, y0 + ch);
+                fill.setShader(null);
+                fill.setColor(0xFF262A33);
+                c.drawRoundRect(card, 10 * dp, 10 * dp, fill);
+                stroke.setColor(Cues.RARITY_COLOR[cv.rarity]);
+                stroke.setStrokeWidth(2 * dp);
+                c.drawRoundRect(card, 10 * dp, 10 * dp, stroke);
+                float pad = cw * 0.05f;
+                text.setTextAlign(Paint.Align.LEFT);
+                text.setColor(Color.WHITE);
+                text.setTextSize(vh * 0.04f);
+                c.drawText(cv.name, x0 + pad, y0 + ch * 0.22f, text);
+                text.setColor(0xFF9AA3B5);
+                text.setTextSize(vh * 0.026f);
+                c.drawText(Cues.RARITY[cv.rarity] + " · 力量 " + cv.force + " · 瞄准 " + cv.aim + " · 旋转 " + cv.spin, x0 + pad, y0 + ch * 0.4f, text);
+                drawCuePreview(c, cv, x0 + pad, y0 + ch * 0.6f, cw - 2 * pad);
+                RectF buy = new RectF(x0 + cw - pad - cw * 0.3f, y0 + ch * 0.72f, x0 + cw - pad, y0 + ch * 0.93f);
+                text.setTextAlign(Paint.Align.CENTER);
+                if (owned) {
+                    button(c, buy, "已拥有", 0xFF2A2F3A, 0xFF444B5A);
+                } else {
+                    button(c, buy, cv.price + " 金币", 0xFF2E7D4F, 0xFF6FE39B);
+                }
+                ovRows.add(card);
+            }
+        } else {
+            float gap = vw * 0.02f, cw = (right - left - gap) / 2, ch = bottom - top;
+            for (int k = 0; k < 2; k++) {
+                float x0 = left + k * (cw + gap);
+                RectF card = new RectF(x0, top, x0 + cw, top + ch);
+                fill.setShader(null);
+                fill.setColor(k == 1 ? 0xFF2E2614 : 0xFF262A33);
+                c.drawRoundRect(card, 12 * dp, 12 * dp, fill);
+                stroke.setColor(k == 1 ? 0xFFFFC94D : 0xFF6A6F7A);
+                stroke.setStrokeWidth(2 * dp);
+                c.drawRoundRect(card, 12 * dp, 12 * dp, stroke);
+                drawChest(c, k, card.centerX(), top + ch * 0.25f, cw * 0.32f, chestOpening ? 1 : 0);
+                text.setTextAlign(Paint.Align.CENTER);
+                text.setColor(k == 1 ? 0xFFFFD54F : Color.WHITE);
+                text.setTextSize(vh * 0.042f);
+                c.drawText(Cues.CHEST_NAMES[k], card.centerX(), top + ch * 0.5f, text);
+                // Published odds.
+                float oy = top + ch * 0.58f;
+                text.setTextSize(vh * 0.027f);
+                for (int r = 0; r < 5; r++) {
+                    int odd = Cues.CHEST_ODDS[k][r];
+                    if (odd == 0) continue;
+                    text.setColor(Cues.RARITY_COLOR[r]);
+                    text.setTextAlign(Paint.Align.LEFT);
+                    c.drawText(Cues.RARITY[r], x0 + cw * 0.25f, oy, text);
+                    text.setTextAlign(Paint.Align.RIGHT);
+                    c.drawText(odd + "%", x0 + cw * 0.75f, oy, text);
+                    oy += vh * 0.036f;
+                }
+                RectF open = new RectF(card.centerX() - cw * 0.25f, top + ch * 0.83f, card.centerX() + cw * 0.25f, top + ch * 0.96f);
+                text.setTextAlign(Paint.Align.CENTER);
+                button(c, open, "开启 · " + Cues.CHEST_PRICES[k] + " 金币", k == 1 ? 0xFF6A4A08 : 0xFF2E7D4F, k == 1 ? 0xFFFFD54F : 0xFF6FE39B);
+                ovRows.add(open);
+            }
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setColor(0xFF7A808C);
+            text.setTextSize(vh * 0.026f);
+            c.drawText("抽到已经有的球杆会换回金币：普通 60 · 稀有 150 · 史诗 400 · 传奇 1000 · 神话 2500",
+                    ovPanel.centerX(), ovPanel.bottom - vh * 0.045f, text);
+        }
+        if (chestResult != null) drawReveal(c);
+        text.setTextAlign(Paint.Align.CENTER);
+    }
+
+    /** The chest result: rays in the rarity's colour, the cue, and whether it's new. */
+    private void drawReveal(Canvas c) {
+        Map<String, Object> r = chestResult;
+        Cues.Cue cv = Cues.byId(Json.str(r.get("cue")));
+        int col = Cues.RARITY_COLOR[cv.rarity];
+        float t = (System.nanoTime() - chestAt) / 1e9f;
+        cueAnimating = true;
+        fill.setShader(null);
+        fill.setColor(0xE6000000);
+        c.drawRect(0, 0, vw, vh, fill);
+        float cx = vw / 2f, cy = vh * 0.42f;
+        // Flash, then rotating rays.
+        if (t < 0.35f) {
+            fill.setColor(((int) (255 * (1 - t / 0.35f)) << 24) | 0xFFFFFF);
+            c.drawRect(0, 0, vw, vh, fill);
+        }
+        int rays = 14;
+        float rl = vw * 0.6f, spin = t * 0.35f;
+        fill.setColor((0x55 << 24) | (col & 0xFFFFFF));
+        for (int i = 0; i < rays; i++) {
+            double a0 = spin + i * Math.PI * 2 / rays, a1 = a0 + Math.PI / rays * 0.6;
+            path.reset();
+            path.moveTo(cx, cy);
+            path.lineTo(cx + (float) Math.cos(a0) * rl, cy + (float) Math.sin(a0) * rl);
+            path.lineTo(cx + (float) Math.cos(a1) * rl, cy + (float) Math.sin(a1) * rl);
+            path.close();
+            c.drawPath(path, fill);
+        }
+        fill.setColor(0xFFFFFFFF);
+        fill.setShader(new RadialGradient(cx, cy, vw * 0.25f, (0x90 << 24) | (col & 0xFFFFFF), col & 0xFFFFFF, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, vw * 0.25f, fill);
+        fill.setShader(null);
+        float grow = Math.min(1, t / 0.6f);
+        float w = vw * 0.55f * (0.6f + 0.4f * grow);
+        drawCuePreview(c, cv, cx - w / 2, cy, w);
+        text.setTextAlign(Paint.Align.CENTER);
+        text.setColor(col);
+        text.setTextSize(vh * 0.05f);
+        c.drawText(Cues.RARITY[cv.rarity], cx, vh * 0.2f, text);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.08f);
+        c.drawText(cv.name, cx, vh * 0.62f, text);
+        text.setTextSize(vh * 0.036f);
+        boolean dup = Json.bool(r.get("duplicate"));
+        text.setColor(dup ? 0xFFFFD54F : 0xFF6FE39B);
+        c.drawText(dup ? "已经拥有，换回 " + (int) Json.num(r.get("refund"), 0) + " 金币" : "获得新球杆！到库存装备它",
+                cx, vh * 0.7f, text);
+        text.setColor(0xFF9AA3B5);
+        text.setTextSize(vh * 0.03f);
+        c.drawText("力量 " + cv.force + " · 瞄准 " + cv.aim + " · 旋转 " + cv.spin, cx, vh * 0.76f, text);
+        if (revealDone()) {
+            ovC.set(cx - vw * 0.08f, vh * 0.82f, cx + vw * 0.08f, vh * 0.92f);
+            button(c, ovC, "好", 0xFF2E7D4F, 0xFF6FE39B);
+        } else {
+            ovC.setEmpty();
+        }
     }
 
     // ---------------------------------------------------------------- mail
@@ -1701,6 +2003,8 @@ public class GameView extends View {
             drawCues(c, left, right, y);
         } else if (overlay == OV_PASS) {
             drawPass(c, left, right, y);
+        } else if (overlay == OV_SHOP) {
+            drawShop(c, left, right, y);
         }
         text.setTextAlign(Paint.Align.CENTER);
         if (overlayLoading || overlayStatus != null) {
@@ -1853,6 +2157,10 @@ public class GameView extends View {
 
     private boolean overlayTouch(MotionEvent e) {
         if (overlay == OV_SETTINGS) { settingsTouch(e); return true; }
+        if (overlay == OV_SHOP && (chestResult != null || chestOpening)) {
+            if (e.getActionMasked() == MotionEvent.ACTION_UP && chestResult != null && revealDone() && tap(ovC, e.getX(), e.getY())) chestResult = null;
+            return true;
+        }
         if (e.getActionMasked() != MotionEvent.ACTION_UP) return true;
         float x = e.getX(), y = e.getY();
         final Account a = account();
@@ -1884,8 +2192,11 @@ public class GameView extends View {
                     if (tap(ovRows.get(i), x, y)) { openProfile(board.get(boardPage * 10 + i).uid); break; }
                 }
             }
+        } else if (overlay == OV_SHOP) {
+            shopTouch(x, y, a);
+            return true;
         } else if (overlay == OV_CUES || overlay == OV_PASS) {
-            int pages = (Cues.ALL.length + PASS_PER_PAGE - 1) / PASS_PER_PAGE;
+            int pages = (PASS_CUES.length + PASS_PER_PAGE - 1) / PASS_PER_PAGE;
             if (overlay == OV_CUES) pages = (Cues.ALL.length + CUES_PER_PAGE - 1) / CUES_PER_PAGE;
             if (tap(ovPrev, x, y)) { if (overlay == OV_CUES) cuePage = Math.max(0, cuePage - 1); else passPage = Math.max(0, passPage - 1); return true; }
             if (tap(ovNext, x, y)) { if (overlay == OV_CUES) cuePage = Math.min(pages - 1, cuePage + 1); else passPage = Math.min(pages - 1, passPage + 1); return true; }
@@ -1894,12 +2205,16 @@ public class GameView extends View {
                 for (int i = 0; i < ovRows.size(); i++) {
                     if (!tap(ovRows.get(i), x, y)) continue;
                     Cues.Cue cv = Cues.ALL[cuePage * CUES_PER_PAGE + i];
-                    if (myLevel() >= cv.level) {
+                    if (ownsCue(cv)) {
                         myCue = cv;
                         prefs.edit().putString("cue", cv.id).apply();
                         overlayStatus = "已装备 " + cv.name;
-                    } else {
+                    } else if (cv.source == Cues.PASS) {
                         overlayStatus = cv.name + " 在 Lv " + cv.level + " 解锁（你现在 Lv " + myLevel() + "）";
+                    } else if (cv.source == Cues.SHOP) {
+                        openShop(0);
+                    } else {
+                        overlayStatus = cv.name + " 只能从宝箱获得";
                     }
                     return true;
                 }
@@ -2515,6 +2830,192 @@ public class GameView extends View {
 
     /** Draws a cue along cueDir (set by the caller), coloured like the given cue. */
     private void drawCueBody(Canvas c, Cues.Cue cv) {
+        if (cv.style == Cues.CLASSIC) drawClassicCue(c, cv);
+        else drawStyledCue(c, cv);
+    }
+
+    private static int alpha(int color, float a) {
+        return (Math.max(0, Math.min(255, (int) (a * 255))) << 24) | (color & 0xFFFFFF);
+    }
+
+    private void cueLine(Canvas c, double[] a, double[] b, int color, float width) {
+        stroke.setColor(color);
+        stroke.setStrokeWidth(Math.max(1f, width));
+        c.drawLine(sx(a[0]), sy(a[1]), sx(b[0]), sy(b[1]), stroke);
+    }
+
+    private void cuePoly(Canvas c, int color, double[]... pts) {
+        path.reset();
+        path.moveTo(sx(pts[0][0]), sy(pts[0][1]));
+        for (int i = 1; i < pts.length; i++) path.lineTo(sx(pts[i][0]), sy(pts[i][1]));
+        path.close();
+        fill.setShader(null);
+        fill.setColor(color);
+        c.drawPath(path, fill);
+    }
+
+    /** Arcade-style cues: one sleek body with a pattern; 神话 cues are animated and glow. */
+    private void drawStyledCue(Canvas c, Cues.Cue cv) {
+        double len = cueDir[6];
+        double t = System.nanoTime() / 1e9;
+        float k = (float) sc;
+        if (cv.animated()) {
+            cueAnimating = true;
+            float pulse = 0.55f + 0.45f * (float) Math.sin(t * 3);
+            double keep = cueWidthK;
+            cueWidthK = keep * 2.2;
+            fill.setShader(null);
+            fill.setColor(alpha(cv.collar, 0.18f + 0.18f * pulse));
+            c.drawPath(cueQuad(0, len), fill);
+            cueWidthK = keep * 1.5;
+            fill.setColor(alpha(cv.collar, 0.22f + 0.2f * pulse));
+            c.drawPath(cueQuad(0, len), fill);
+            cueWidthK = keep;
+        }
+        cueSeg(c, 0, 7, cv.tip);
+        cueSeg(c, 7, 24, cv.ferrule);
+        fill.setColor(0xFFFFFFFF);
+        fill.setShader(new LinearGradient(sx(cueAt(24, 0)[0]), sy(cueAt(24, 0)[1]), sx(cueAt(len, 0)[0]), sy(cueAt(len, 0)[1]),
+                cv.shaftA, cv.shaftB, Shader.TileMode.CLAMP));
+        c.drawPath(cueQuad(24, len), fill);
+        fill.setShader(null);
+
+        c.save();
+        c.clipPath(cueQuad(24, len));
+        switch (cv.style) {
+            case Cues.STRIPES: {
+                int n = 0;
+                for (double d = 140; d < len; d += 64, n++) {
+                    cuePoly(c, n % 2 == 0 ? cv.point : cv.ring,
+                            cueAt(d, 1.3), cueAt(d + 26, 1.3), cueAt(d + 56, -1.3), cueAt(d + 30, -1.3));
+                }
+                break;
+            }
+            case Cues.FLAMES:
+            case Cues.FIRE: {
+                boolean live = cv.style == Cues.FIRE;
+                double[] lanes = {-0.6, -0.2, 0.2, 0.6};
+                for (int layer = 0; layer < 2; layer++) {
+                    int color = layer == 0 ? cv.point : cv.ring;
+                    for (int i = 0; i < lanes.length; i++) {
+                        double wob = live ? 60 * Math.sin(t * 6 + i * 1.7) : 0;
+                        double apex = 420 + i * 70 + layer * 180 + wob;
+                        double base = layer == 0 ? 0.42 : 0.24;
+                        cuePoly(c, color, cueAt(len, lanes[i] - base), cueAt(len, lanes[i] + base), cueAt(apex, lanes[i] * 0.7));
+                    }
+                }
+                break;
+            }
+            case Cues.NEON: {
+                for (double d = 120; d < len - 40; d += 180) {
+                    cueLine(c, cueAt(d, 0), cueAt(d + 120, 0), alpha(cv.point, 0.25f), (float) (cueHalfWidth(d) * 1.6 * k));
+                    cueLine(c, cueAt(d, 0), cueAt(d + 120, 0), cv.point, (float) (cueHalfWidth(d) * 0.5 * k));
+                }
+                cueLine(c, cueAt(60, 0.82), cueAt(len - 20, 0.82), alpha(cv.ring, 0.7f), 1.4f * dp * Math.min(1f, k * 4));
+                cueLine(c, cueAt(60, -0.82), cueAt(len - 20, -0.82), alpha(cv.ring, 0.7f), 1.4f * dp * Math.min(1f, k * 4));
+                break;
+            }
+            case Cues.GEMS:
+            case Cues.GOLD_SHINE: {
+                for (double d = 560; d < len - 60; d += 76) {
+                    cuePoly(c, cv.point, cueAt(d - 30, 0), cueAt(d, 0.9), cueAt(d + 30, 0), cueAt(d, -0.9));
+                    cuePoly(c, alpha(cv.ring, 0.9f), cueAt(d - 12, 0), cueAt(d, 0.38), cueAt(d + 12, 0), cueAt(d, -0.38));
+                }
+                break;
+            }
+            case Cues.GALAXY: {
+                for (int i = 0; i < 3; i++) {
+                    double mid = (i * 470 + t * 90) % (len + 300) - 150;
+                    fill.setColor(0xFFFFFFFF);
+                    fill.setShader(new LinearGradient(sx(cueAt(mid - 160, 0)[0]), sy(cueAt(mid - 160, 0)[1]),
+                            sx(cueAt(mid + 160, 0)[0]), sy(cueAt(mid + 160, 0)[1]),
+                            new int[]{0x00000000, alpha(i == 1 ? cv.ring : cv.point, 0.45f), 0x00000000}, null, Shader.TileMode.CLAMP));
+                    c.drawPath(cueQuad(24, len), fill);
+                }
+                fill.setShader(null);
+                for (int i = 0; i < 60; i++) {
+                    double d = 40 + (i * 977) % (int) (len - 80);
+                    double side = ((i * 613) % 180) / 100.0 - 0.9;
+                    float tw = 0.35f + 0.65f * (float) (0.5 + 0.5 * Math.sin(t * 3 + i * 1.3));
+                    fill.setColor(alpha(0xFFFFFF, tw));
+                    double[] q = cueAt(d, side);
+                    c.drawCircle(sx(q[0]), sy(q[1]), (float) (cueHalfWidth(d) * (0.1 + 0.07 * (i % 3)) * k), fill);
+                }
+                break;
+            }
+            case Cues.THUNDER: {
+                java.util.Random rr = new java.util.Random((long) (t * 9));
+                for (int bolt = 0; bolt < 2; bolt++) {
+                    double[] prev = cueAt(80 + bolt * 40, 0);
+                    for (double d = 140 + bolt * 40; d < len - 20; d += 55) {
+                        double[] q = cueAt(d, rr.nextDouble() * 1.4 - 0.7);
+                        cueLine(c, prev, q, alpha(cv.point, 0.35f), (float) (cueHalfWidth(d) * 0.9 * k));
+                        cueLine(c, prev, q, bolt == 0 ? 0xFFFFFFFF : cv.ring, (float) (cueHalfWidth(d) * 0.22 * k));
+                        prev = q;
+                    }
+                }
+                break;
+            }
+            case Cues.DRAGON: {
+                stroke.setStyle(Paint.Style.STROKE);
+                for (double d = 300; d < len - 30; d += 34) {
+                    for (int row = -1; row <= 1; row += 2) {
+                        double[] q = cueAt(d + (row > 0 ? 17 : 0), row * 0.42);
+                        stroke.setColor(alpha(cv.point, 0.85f));
+                        stroke.setStrokeWidth(Math.max(1f, (float) (2.2 * k)));
+                        c.drawCircle(sx(q[0]), sy(q[1]), (float) (cueHalfWidth(d) * 0.5 * k), stroke);
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        // Moving shine on gold and dragon cues.
+        if (cv.style == Cues.GOLD_SHINE || cv.style == Cues.DRAGON) {
+            double mid = (t * 520) % (len + 500) - 250;
+            fill.setColor(0xFFFFFFFF);
+            fill.setShader(new LinearGradient(sx(cueAt(mid - 110, 0)[0]), sy(cueAt(mid - 110, 0)[1]),
+                    sx(cueAt(mid + 110, 0)[0]), sy(cueAt(mid + 110, 0)[1]),
+                    new int[]{0x00FFFFFF, 0xB0FFFFFF, 0x00FFFFFF}, null, Shader.TileMode.CLAMP));
+            c.drawPath(cueQuad(24, len), fill);
+            fill.setShader(null);
+        }
+        c.restore();
+
+        cueSeg(c, 700, 714, cv.collar);
+        cueSeg(c, len - 150, len - 140, cv.ring);
+        cueSeg(c, len - 14, len, cv.butt);
+        shadeCue(c, len);
+
+        // Embers drifting off the phoenix cue.
+        if (cv.style == Cues.FIRE) {
+            for (int i = 0; i < 16; i++) {
+                double ph = (t * 0.7 + i * 0.137) % 1.0;
+                double d = 260 + (i * 211) % (int) (len - 300);
+                double side = (i % 2 == 0 ? 1 : -1) * (1.1 + ph * 2.2);
+                double[] q = cueAt(d - ph * 60, side);
+                fill.setColor(alpha(i % 3 == 0 ? cv.ring : cv.point, (float) (1 - ph)));
+                c.drawCircle(sx(q[0]), sy(q[1]), (float) ((2.2 - ph * 1.4) * k * cueWidthK), fill);
+            }
+        }
+    }
+
+    /** Round the cue: light along one side, shade along the other, in short sections for the taper. */
+    private void shadeCue(Canvas c, double len) {
+        for (int k = 0; k < 10; k++) {
+            double d0 = len * k / 10, d1 = len * (k + 1) / 10, dm = (d0 + d1) / 2;
+            double[] e0 = cueAt(dm, 1), e1 = cueAt(dm, -1);
+            fill.setColor(0xFFFFFFFF);
+            fill.setShader(new LinearGradient(sx(e0[0]), sy(e0[1]), sx(e1[0]), sy(e1[1]),
+                    new int[]{0x80000000, 0x18000000, 0x60FFFFFF, 0x00FFFFFF, 0x20000000, 0x90000000},
+                    new float[]{0f, 0.14f, 0.3f, 0.45f, 0.7f, 1f}, Shader.TileMode.CLAMP));
+            c.drawPath(cueQuad(d0, d1 + 0.5), fill);
+        }
+        fill.setShader(null);
+    }
+
+    private void drawClassicCue(Canvas c, Cues.Cue cv) {
         double len = cueDir[6];
         cueSeg(c, 0, 7, cv.tip);                     // chalked tip
         cueSeg(c, 7, 24, cv.ferrule);                // ferrule
@@ -3025,6 +3526,8 @@ public class GameView extends View {
                     openBoard();
                 } else if (tap(friendsBtn, x, y)) {
                     openFriends();
+                } else if (tap(shopBtn, x, y)) {
+                    openShop(0);
                 } else if (tap(invBtn, x, y)) {
                     openCues();
                 } else if (tap(passBtn, x, y)) {

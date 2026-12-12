@@ -15,8 +15,18 @@ public final class Account {
 
     public static final class Profile {
         public String uid, name = "", code = "";
-        public int level = 1, xp, r, games, wins, rg, rw, cg, cw;
+        public int level = 1, xp, r, games, wins, rg, rw, cg, cw, coins;
         public long lastSeen;
+        /** Cues owned through the shop, chests or the admin (level pass cues come from the level). */
+        public java.util.Set<String> inv = new java.util.HashSet<>();
+
+        void readWallet(Object o) {
+            Map<String, Object> w = Json.obj(o);
+            coins = w != null ? (int) Json.num(w.get("coins"), 0) : 0;
+            inv = new java.util.HashSet<>();
+            Map<String, Object> m = w != null ? Json.obj(w.get("inv")) : null;
+            if (m != null) inv.addAll(m.keySet());
+        }
 
         static Profile from(String uid, Object o) {
             Map<String, Object> m = Json.obj(o);
@@ -96,21 +106,46 @@ public final class Account {
     public Profile register(String name) throws IOException {
         ensureSignedIn();
         Profile p = Profile.from(b.uid(), call("/register", Json.map("name", name)));
-        if (p != null) me = p;
+        if (p != null) {
+            p.readWallet(b.get("users/" + b.uid() + "/wallet"));
+            me = p;
+        }
         return p;
     }
 
     public Profile loadMe() throws IOException {
         ensureSignedIn();
         Profile p = Profile.from(b.uid(), b.get("users/" + b.uid() + "/public"));
-        if (p != null) me = p;
+        if (p != null) {
+            p.readWallet(b.get("users/" + b.uid() + "/wallet"));
+            me = p;
+        }
         return p;
+    }
+
+    /** Buys a shop cue; returns coins left. */
+    public int buy(String cueId) throws IOException {
+        Map<String, Object> r = call("/buy", Json.map("cue", cueId));
+        int coins = (int) Json.num(r.get("coins"), 0);
+        if (me != null) { me.coins = coins; me.inv.add(cueId); }
+        return coins;
+    }
+
+    /** Opens a chest: cue (id), rarity, duplicate, refund, coins. */
+    public Map<String, Object> openChest(String chest) throws IOException {
+        Map<String, Object> r = call("/chest", Json.map("chest", chest));
+        if (me != null) {
+            me.coins = (int) Json.num(r.get("coins"), me.coins);
+            if (Json.str(r.get("cue")) != null) me.inv.add(Json.str(r.get("cue")));
+        }
+        return r;
     }
 
     public Profile load(String uid) throws IOException {
         ensureSignedIn();
         Profile p = Profile.from(uid, b.get("users/" + uid + "/public"));
         if (p != null) {
+            p.readWallet(b.get("users/" + uid + "/wallet"));
             Object t = b.get("presence/" + uid);
             if (t instanceof Number) p.lastSeen = ((Number) t).longValue();
         }

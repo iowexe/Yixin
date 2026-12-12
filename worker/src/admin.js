@@ -19,6 +19,11 @@ button{cursor:pointer;margin:2px}button.bad{border-color:#e07070}button.ok{borde
 </style></head><body>
 <h1>Yixin 撞球 · 后台</h1>
 <p><input id="key" type="password" placeholder="管理员密码"> <button data-act="load">载入</button></p>
+<div class="card" id="players"><h2>玩家物品</h2>
+ <div class="row"><input id="pcode" placeholder="玩家好友码（6 位）" style="width:220px"> <button data-act="pWallet">查看</button>
+ <input id="pcoins" type="number" value="10000" style="width:120px"> <button data-act="pGiveAll" class="ok">给予全部球杆 + 这些金币</button>
+ <button data-act="pAddCoins">只加金币</button></div>
+ <div id="pout" class="r"></div></div>
 <div class="card" id="mail"><h2>邮件</h2><div class="muted">载入后显示。</div></div>
 <div class="card" id="bots"><h2>测试机器人 <span class="muted">（正式上架前删除）</span></h2><div class="muted">载入后显示。</div></div>
 <h1>检举</h1>

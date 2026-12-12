@@ -1,0 +1,30 @@
+name: Grant items
+
+# Run by hand: gives one player every cue (and optionally coins) through the admin API,
+# using the ADMIN_KEY repo secret. Same as the "给予全部球杆" button on the admin page.
+on:
+  workflow_dispatch:
+    inputs:
+      player:
+        description: "Friend code (6 digits) or user id"
+        required: true
+      coins:
+        description: "Coins to add"
+        required: false
+        default: "0"
+
+jobs:
+  grant:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Give every cue
+        env:
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+          PLAYER: ${{ github.event.inputs.player }}
+          COINS: ${{ github.event.inputs.coins }}
+        run: |
+          key=$(printf '%s' "$ADMIN_KEY" | tr -d '[:space:]')
+          body=$(jq -n --arg key "$key" --arg to "$PLAYER" --argjson coins "${COINS:-0}" '{key:$key, action:"giveAll", to:$to, coins:$coins}')
+          out=$(curl -sS -X POST https://yixin-api.f3548110.workers.dev/admin -H 'content-type: application/json' -d "$body")
+          echo "$out" | jq '{ok, name, cues, coins, error}'
+          echo "$out" | jq -e '.ok == true' > /dev/null
