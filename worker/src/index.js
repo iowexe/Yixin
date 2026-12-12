@@ -411,12 +411,74 @@ async function admin(db, env, body, now) {
       const reports = (await db.get("reports")) || {};
       const flags = (await db.get("flags")) || {};
       const out = [];
+      // How often each player reports others, and how often they are reported themselves,
+      // so a reporter who files many reports against many people stands out.
+      const filed = {};
+      for (const rs of Object.values(reports)) {
+        for (const k of Object.keys(rs || {})) {
+          const from = k.split("_")[0];
+          filed[from] = (filed[from] || 0) + 1;
+        }
+      }
+      const reporters = {};
       for (const [uid, rs] of Object.entries(reports)) {
         const pub = (await db.get(`users/${uid}/public`)) || {};
         const mod = (await db.get(`users/${uid}/mod`)) || {};
         out.push({ uid, name: pub.name, code: pub.code, r: pub.r, mod, reports: rs });
+        for (const k of Object.keys(rs || {})) {
+          const from = k.split("_")[0];
+          if (reporters[from]) continue;
+          const rp = (await db.get(`users/${from}/public`)) || {};
+          const rm = (await db.get(`users/${from}/mod`)) || {};
+          reporters[from] = {
+            uid: from, name: rp.name || "（已删除）", code: rp.code || "", level: rp.level || 1,
+            games: rp.games || 0, wins: rp.wins || 0, created: rp.created || 0, banned: !!rm.banned,
+            filed: filed[from] || 0, reported: Object.keys(reports[from] || {}).length,
+          };
+        }
       }
-      return { players: out, flags };
+      return { players: out, flags, reporters };
+    }
+    case "room": {
+      const id = String(body.room || "");
+      if (!/^[a-z0-9]{6,20}$/.test(id)) throw new HttpError(400, "bad room");
+      const room = await db.get(`rooms/${id}`);
+      if (!room) throw new HttpError(404, "这局的记录已经不存在");
+      return { room };
+    }
+    case "mailSend": {
+      const title = String(body.title || "").trim().slice(0, 40);
+      const text = String(body.body || "").trim().slice(0, 1000);
+      if (!title || !text) throw new HttpError(400, "标题和内容都要填");
+      const id = (now.toString(36) + randomId().slice(0, 4));
+      const mail = { title, body: text, t: now };
+      const to = String(body.to || "").trim();
+      if (!to) {
+        await db.put(`mailAll/${id}`, mail);
+        await db.put(`mailLog/${id}`, { to: "all", toName: "全体玩家", title, t: now });
+        return { ok: true, id, toName: "全体玩家" };
+      }
+      let uid = to;
+      if (/^\d{6}$/.test(to)) uid = await db.get(`codes/${to}`);
+      const pub = uid ? await db.get(`users/${uid}/public`) : null;
+      if (!pub) throw new HttpError(404, "找不到这个玩家");
+      await db.put(`mail/${uid}/${id}`, mail);
+      await db.put(`mailLog/${id}`, { to: uid, toName: `${pub.name}（${pub.code}）`, title, t: now });
+      return { ok: true, id, toName: pub.name };
+    }
+    case "mailList": {
+      const log = (await db.get("mailLog")) || {};
+      const list = Object.entries(log).map(([id, m]) => ({ id, ...m })).sort((a, b) => b.t - a.t).slice(0, 50);
+      return { mails: list };
+    }
+    case "mailDelete": {
+      const id = String(body.id || "");
+      const log = await db.get(`mailLog/${id}`);
+      if (!log) return { ok: false };
+      if (log.to === "all") await db.del(`mailAll/${id}`);
+      else await db.del(`mail/${log.to}/${id}`);
+      await db.del(`mailLog/${id}`);
+      return { ok: true };
     }
     case "ban": await db.patch(`users/${target}/mod`, { banned: true }); return { ok: true };
     case "unban": await db.patch(`users/${target}/mod`, { banned: false }); return { ok: true };
@@ -435,6 +497,12 @@ async function admin(db, env, body, now) {
       return { ok: true };
     }
     case "clearReports": await db.del(`reports/${target}`); return { ok: true };
+    case "delReport": {
+      const key = String(body.report || "");
+      if (!/^[A-Za-z0-9]{6,40}_[a-z]{3,8}$/.test(key)) throw new HttpError(400, "bad report");
+      await db.del(`reports/${target}/${key}`);
+      return { ok: true };
+    }
     case "clearFlag": await db.del(`flags/${String(body.room || "")}`); return { ok: true };
     case "botsStatus": {
       const cfg = (await db.get("meta/bots")) || {};
@@ -493,6 +561,8 @@ async function admin(db, env, body, now) {
 }
 
 import { ADMIN_HTML } from "./admin.js";
+import { adminClient } from "./admin-client.js";
+import { replayLib } from "./replay.js";
 
 // ------------------------------------------------------------------ entry
 
@@ -506,6 +576,12 @@ export async function handle(req, env, fetchImpl = fetch) {
   try {
     if (req.method === "GET" && url.pathname === "/admin") {
       return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    if (req.method === "GET" && url.pathname === "/admin/app.js") {
+      return new Response("(" + adminClient.toString() + ")();", { headers: { "content-type": "application/javascript; charset=utf-8" } });
+    }
+    if (req.method === "GET" && url.pathname === "/admin/replay.js") {
+      return new Response("window.ReplayLib = (" + replayLib.toString() + ")();", { headers: { "content-type": "application/javascript; charset=utf-8" } });
     }
     if (req.method === "GET" && url.pathname === "/") return json({ ok: true, service: "yixin" });
     if (req.method !== "POST") throw new HttpError(405, "POST only");

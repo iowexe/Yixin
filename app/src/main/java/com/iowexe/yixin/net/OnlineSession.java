@@ -188,6 +188,13 @@ public final class OnlineSession {
         net.execute(() -> { retry(() -> b.put("rooms/" + id + "/moves/m" + n, move)); touch(); });
     }
 
+    /** The table before the first shot, for replays. Written once. */
+    public void sendInit(Map<String, Object> state) {
+        if (closed) return;
+        final String id = room;
+        net.execute(() -> { try { b.put("rooms/" + id + "/init", state); } catch (Exception ignored) { } });
+    }
+
     public void sendState(int n, Map<String, Object> state) {
         if (closed) return;
         state.put("by", (double) me);

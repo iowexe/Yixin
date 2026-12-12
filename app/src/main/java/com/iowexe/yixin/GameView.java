@@ -318,6 +318,7 @@ public class GameView extends View {
                 try {
                     Account a = account();
                     if (a != null && a.me != null) a.heartbeat();
+                    checkMail();
                 } catch (Exception ignored) { }
                 try { Thread.sleep(60_000); } catch (InterruptedException e) { return; }
             }
@@ -501,6 +502,9 @@ public class GameView extends View {
         game.message = ("ranked".equals(mode) ? "排名战" : "休闲池") + "配对成功！对手：" + oppName + "，" + game.message;
         phase = game.current == 0 ? IDLE : REMOTE;
         turnStart = System.nanoTime();
+        // The opening table, so the admin replay can show the break. Seat 0 writes it (or we do,
+        // against a test bot); both phones rack the same balls from the shared seed.
+        if (online != null && (me == 0 || botGame)) online.sendInit(GameSync.state(game, me));
         if (botGame && game.current == 1) startAi(botLevel, true);
         invalidate();
     }
@@ -514,6 +518,7 @@ public class GameView extends View {
     private void botAfterShot() {
         int seat = shooter == 0 ? myShared() : 1 - myShared();
         for (int k = 0; k < 4; k++) seatStats[seat][k] += game.lastShot[k];
+        if (online != null) online.sendState(moveCount, GameSync.state(game, myShared()));
         moveCount++;
         version++;
         calledManual = false;
@@ -735,9 +740,10 @@ public class GameView extends View {
     private void shoot() {
         shotCalled = game.targetIsEight(0) ? currentCall() : -1;
         shooter = game.current;
-        if (onlineGame && online != null && !botGame) {
-            online.sendMove(moveCount, GameSync.move(aim, power, spinX, spinY,
-                    game.w.x[0], game.w.y[0], shotCalled));
+        if (onlineGame && online != null) {
+            Map<String, Object> mv = GameSync.move(aim, power, spinX, spinY, game.w.x[0], game.w.y[0], shotCalled);
+            if (botGame) mv.put("who", (double) myShared());   // recorded for the admin replay only
+            online.sendMove(moveCount, mv);
         }
         sfx.cue(power);
         game.beginShot(aim, power, spinX, spinY);
@@ -875,6 +881,13 @@ public class GameView extends View {
                 shotCalled = aiShot.called;
                 shooter = game.current;
                 sfx.cue(aiShot.power);
+                if (onlineGame && botGame && online != null) {
+                    // The test bot's shot, recorded so the admin replay shows the whole game.
+                    Map<String, Object> mv = GameSync.move(aiShot.angle, aiShot.power, aiShot.spinX, aiShot.spinY,
+                            game.w.x[0], game.w.y[0], shotCalled);
+                    mv.put("who", (double) (1 - myShared()));
+                    online.sendMove(moveCount, mv);
+                }
                 game.beginShot(aiShot.angle, aiShot.power, aiShot.spinX, aiShot.spinY);
                 power = 0;
                 acc = 0;
@@ -1056,6 +1069,7 @@ public class GameView extends View {
 
         friendsBtn.set(vw - 14 * dp - vw * 0.12f, vh * 0.86f, vw - 14 * dp, vh * 0.96f);
         button(c, friendsBtn, "好友", 0xFF2A2F3A, 0xFF70A0E0);
+        if (unreadMail > 0) badge(c, friendsBtn.right - 6 * dp, friendsBtn.top + 6 * dp, unreadMail);
 
         if (accountError != null) {
             text.setColor(0xFFFF8A80);
@@ -1093,7 +1107,7 @@ public class GameView extends View {
 
     // ---------------------------------------------------------------- overlays
 
-    private static final int OV_NONE = 0, OV_PROFILE = 1, OV_BOARD = 2, OV_FRIENDS = 3, OV_SETTINGS = 4;
+    private static final int OV_NONE = 0, OV_PROFILE = 1, OV_BOARD = 2, OV_FRIENDS = 3, OV_SETTINGS = 4, OV_MAIL = 5;
     private int overlay = OV_NONE;
     private Account.Profile shown;
     private boolean shownIsMe, shownIsFriend;
@@ -1160,6 +1174,138 @@ public class GameView extends View {
             int wr = p != null ? a.worldRank(p.r) : -1;
             post(() -> { board = l; myWorldRank = wr; });
         }));
+    }
+
+    // ---------------------------------------------------------------- mail
+    private java.util.List<Account.Mail> mailList = new java.util.ArrayList<>();
+    private Account.Mail mailOpen;
+    private volatile int unreadMail;
+
+    private void openMail() {
+        final Account a = account();
+        if (a == null) return;
+        overlay = OV_MAIL;
+        mailOpen = null;
+        load(io(() -> {
+            final java.util.List<Account.Mail> l = a.mail();
+            post(() -> { mailList = l; refreshUnread(l); });
+        }));
+    }
+
+    private void refreshUnread(java.util.List<Account.Mail> l) {
+        int n = 0;
+        for (Account.Mail m : l) if (!m.read) n++;
+        unreadMail = n;
+    }
+
+    private void checkMail() {
+        final Account a = account();
+        if (a == null) return;
+        try {
+            final int n = a.unreadMail();
+            post(() -> { unreadMail = n; invalidate(); });
+        } catch (Exception ignored) { }
+    }
+
+    private void badge(Canvas c, float cx, float cy, int n) {
+        float r = 10 * dp;
+        fill.setShader(null);
+        fill.setColor(0xFFE53935);
+        c.drawCircle(cx, cy, r, fill);
+        text.setColor(Color.WHITE);
+        text.setTextSize(r * 1.2f);
+        text.setTextAlign(Paint.Align.CENTER);
+        c.drawText(n > 99 ? "99+" : String.valueOf(n), cx, cy + r * 0.42f, text);
+    }
+
+    private void drawMail(Canvas c, float left, float right, float y) {
+        text.setTextAlign(Paint.Align.LEFT);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.055f);
+        if (mailOpen == null) {
+            c.drawText("邮件", left, y, text);
+            text.setTextAlign(Paint.Align.CENTER);
+            ovA.set(right - vw * 0.13f, y - vh * 0.06f, right - vh * 0.13f, y + vh * 0.02f);
+            button(c, ovA, "返回好友", 0xFF2A2F3A, 0xFF444B5A);
+            text.setTextAlign(Paint.Align.LEFT);
+            float ry = y + vh * 0.11f, rowH = vh * 0.09f;
+            java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.US);
+            for (Account.Mail m : mailList) {
+                if (ry > ovPanel.bottom - rowH * 0.4f) break;
+                RectF row = new RectF(left - 6 * dp, ry - rowH * 0.68f, right + 6 * dp, ry + rowH * 0.28f);
+                fill.setShader(null);
+                fill.setColor(m.read ? 0xFF242830 : 0xFF2A3342);
+                c.drawRoundRect(row, 8 * dp, 8 * dp, fill);
+                if (!m.read) {
+                    fill.setColor(0xFFE53935);
+                    c.drawCircle(left + 6 * dp, ry - vh * 0.013f, 5 * dp, fill);
+                }
+                text.setColor(m.read ? 0xFFB0B8C8 : Color.WHITE);
+                text.setTextSize(vh * 0.04f);
+                c.drawText(ellipsize((m.all ? "【公告】" : "") + m.title, right - left - vw * 0.16f), left + 18 * dp, ry, text);
+                text.setTextAlign(Paint.Align.RIGHT);
+                text.setColor(0xFF9AA3B5);
+                text.setTextSize(vh * 0.032f);
+                c.drawText(df.format(new java.util.Date(m.t)), right, ry, text);
+                text.setTextAlign(Paint.Align.LEFT);
+                ovRows.add(row);
+                ry += rowH;
+            }
+            if (mailList.isEmpty() && !overlayLoading) {
+                text.setColor(0xFF9AA3B5);
+                text.setTextSize(vh * 0.036f);
+                c.drawText("没有邮件。", left, ry, text);
+            }
+        } else {
+            Account.Mail m = mailOpen;
+            text.setTextSize(vh * 0.05f);
+            c.drawText(ellipsize((m.all ? "【公告】" : "") + m.title, right - left - vw * 0.12f), left, y, text);
+            text.setColor(0xFF9AA3B5);
+            text.setTextSize(vh * 0.032f);
+            c.drawText(new java.text.SimpleDateFormat("yyyy/MM/dd HH:mm", java.util.Locale.US).format(new java.util.Date(m.t))
+                    + (m.all ? "  · 发给所有玩家" : ""), left, y + vh * 0.055f, text);
+            text.setColor(Color.WHITE);
+            text.setTextSize(vh * 0.04f);
+            float ly = y + vh * 0.14f, lh = vh * 0.058f;
+            for (String line : wrap(m.body == null ? "" : m.body, right - left)) {
+                if (ly > ovPanel.bottom - vh * 0.16f) { c.drawText("…", left, ly, text); break; }
+                c.drawText(line, left, ly, text);
+                ly += lh;
+            }
+            text.setTextAlign(Paint.Align.CENTER);
+            float bw = vw * 0.12f, by = ovPanel.bottom - vh * 0.13f;
+            ovA.set(ovPanel.centerX() - bw - 6 * dp, by, ovPanel.centerX() - 6 * dp, by + vh * 0.09f);
+            ovB.set(ovPanel.centerX() + 6 * dp, by, ovPanel.centerX() + bw + 6 * dp, by + vh * 0.09f);
+            button(c, ovA, "返回", 0xFF2A2F3A, 0xFF444B5A);
+            button(c, ovB, "删除", 0xFF3A2424, 0xFFE07070);
+        }
+        text.setTextAlign(Paint.Align.CENTER);
+    }
+
+    /** Breaks text into lines that fit the width; works for Chinese (no spaces) and keeps line breaks. */
+    private java.util.List<String> wrap(String s, float width) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String para : s.split("\n", -1)) {
+            StringBuilder line = new StringBuilder();
+            for (int i = 0; i < para.length(); i++) {
+                char ch = para.charAt(i);
+                if (line.length() > 0 && text.measureText(line.toString() + ch) > width) {
+                    out.add(line.toString());
+                    line.setLength(0);
+                }
+                line.append(ch);
+            }
+            out.add(line.toString());
+        }
+        return out;
+    }
+
+    private String ellipsize(String s, float width) {
+        if (s == null) return "";
+        if (text.measureText(s) <= width) return s;
+        String t = s;
+        while (t.length() > 1 && text.measureText(t + "…") > width) t = t.substring(0, t.length() - 1);
+        return t + "…";
     }
 
     private void openFriends() {
@@ -1271,10 +1417,13 @@ public class GameView extends View {
             c.drawText("好友", left, y, text);
             text.setTextSize(vh * 0.035f);
             text.setColor(0xFF9AA3B5);
-            c.drawText("我的 ID：" + (p != null ? p.code : "—") + "（把它告诉朋友）", left + vw * 0.08f, y, text);
+            c.drawText("我的 ID：" + (p != null ? p.code : "—"), left + vw * 0.08f, y, text);
             text.setTextAlign(Paint.Align.CENTER);
             ovA.set(right - vw * 0.13f, y - vh * 0.06f, right - vh * 0.13f, y + vh * 0.02f);
             button(c, ovA, "添加好友", 0xFF2E7D4F, 0xFF6FE39B);
+            ovB.set(ovA.left - vw * 0.11f, ovA.top, ovA.left - vw * 0.01f, ovA.bottom);
+            button(c, ovB, "邮件", 0xFF2A2F3A, 0xFF70A0E0);
+            if (unreadMail > 0) badge(c, ovB.right - 4 * dp, ovB.top + 4 * dp, unreadMail);
             text.setTextAlign(Paint.Align.LEFT);
             float ry = y + vh * 0.09f, rowH = vh * 0.075f;
             for (Account.Profile q : reqList) {
@@ -1313,6 +1462,8 @@ public class GameView extends View {
                 text.setTextSize(vh * 0.036f);
                 c.drawText("还没有好友。按「添加好友」输入朋友的 ID。", left, ry, text);
             }
+        } else if (overlay == OV_MAIL) {
+            drawMail(c, left, right, y);
         }
         text.setTextAlign(Paint.Align.CENTER);
         if (overlayLoading || overlayStatus != null) {
@@ -1496,8 +1647,33 @@ public class GameView extends View {
                     if (tap(ovRows.get(i), x, y)) { openProfile(board.get(boardPage * 10 + i).uid); break; }
                 }
             }
+        } else if (overlay == OV_MAIL) {
+            if (mailOpen == null) {
+                if (tap(ovA, x, y)) { openFriends(); return true; }
+                for (int i = 0; i < ovRows.size() && i < mailList.size(); i++) {
+                    if (tap(ovRows.get(i), x, y)) {
+                        final Account.Mail m = mailList.get(i);
+                        mailOpen = m;
+                        if (!m.read) load(io(() -> { a.markRead(m); final int n = a.unreadMail(); post(() -> unreadMail = n); }));
+                        return true;
+                    }
+                }
+            } else {
+                if (tap(ovA, x, y)) { mailOpen = null; return true; }
+                if (tap(ovB, x, y)) {
+                    final Account.Mail m = mailOpen;
+                    mailOpen = null;
+                    load(io(() -> {
+                        a.deleteMail(m);
+                        final java.util.List<Account.Mail> l = a.mail();
+                        post(() -> { mailList = l; refreshUnread(l); overlayStatus = "已删除"; });
+                    }));
+                    return true;
+                }
+            }
         } else if (overlay == OV_FRIENDS) {
             if (tap(ovA, x, y)) { askFriendCode(); return true; }
+            if (tap(ovB, x, y)) { openMail(); return true; }
             for (int i = 0; i < ovAccept.size(); i++) {
                 final Account.Profile q = reqList.get(i);
                 if (tap(ovAccept.get(i), x, y)) { load(io(() -> { a.accept(q.uid); post(this::openFriends); })); return true; }

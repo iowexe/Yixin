@@ -216,11 +216,57 @@ check(Object.values(root.codes).every((u) => !botUids.includes(u)), "bot friend 
 
 // ---------------------------------------------------------------- admin page
 {
-  const html = Object.values(adminPage).find((v) => typeof v === "string");
-  const js = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-  let ok = true;
-  try { new Function(js); } catch (e) { ok = false; console.log("   admin page script:", e.message); }
-  check(ok, "admin page script has no syntax errors");
+  // The page and both scripts must parse, exactly as the browser receives them.
+  const get = async (path) => (await handle(new Request("https://w.example" + path), env, fakeFetch)).text();
+  const html = await get("/admin");
+  check(html.includes('src="/admin/app.js"') && html.includes('src="/admin/replay.js"'), "admin page loads its scripts");
+  for (const path of ["/admin/app.js", "/admin/replay.js"]) {
+    let ok = true;
+    try { new Function(await get(path)); } catch (e) { ok = false; console.log("   " + path + ":", e.message); }
+    check(ok, path + " has no syntax errors");
+  }
+}
+
+// ---------------------------------------------------------------- replay physics = app physics
+{
+  const { replayLib } = await import("../src/replay.js");
+  const L = replayLib();
+  const cases = JSON.parse(await (await import("node:fs/promises")).readFile(new URL("./physics-cases.json", import.meta.url), "utf8"));
+  let worst = 0, pockets = 0;
+  for (const c of cases) {
+    const w = new L.World(); w.load(c.b); w.shoot(...c.s);
+    let n = 0; while (w.moving() && n < 4800) { w.step(); n++; }
+    for (let i = 0; i < 16; i++) {
+      if ((c.a[i * 3] > 0.5) !== w.on[i]) { pockets++; continue; }
+      if (w.on[i]) worst = Math.max(worst, Math.hypot(w.x[i] - c.a[i * 3 + 1], w.y[i] - c.a[i * 3 + 2]));
+    }
+  }
+  check(pockets === 0 && worst < 0.5, `replay physics matches the app (${cases.length} shots, worst ${worst.toFixed(3)} mm)`);
+}
+
+// ---------------------------------------------------------------- mail, reporters, replays
+{
+  const target = "uBBBBBBBBBBB";
+  const code = root.users[target].public.code;
+  let r = await adminCall({ key: env.ADMIN_KEY, action: "mailSend", to: code, title: "你好", body: "欢迎来玩" });
+  check(r.ok && root.mail[target] && Object.values(root.mail[target])[0].title === "你好", "mail to one player by friend code");
+  r = await adminCall({ key: env.ADMIN_KEY, action: "mailSend", to: "", title: "公告", body: "维护通知" });
+  check(r.ok && Object.values(root.mailAll).some((m) => m.title === "公告"), "mail to everyone");
+  r = await adminCall({ key: env.ADMIN_KEY, action: "mailSend", to: "999999", title: "x", body: "y" });
+  check(r.error === "找不到这个玩家", "mail to unknown code refused");
+  r = await adminCall({ key: env.ADMIN_KEY, action: "mailList" });
+  check(r.mails.length === 2, "sent mail listed");
+  const all = r.mails.find((m) => m.to === "all");
+  await adminCall({ key: env.ADMIN_KEY, action: "mailDelete", id: all.id });
+  check(!root.mailAll || !root.mailAll[all.id], "broadcast mail recalled");
+  r = await adminCall({ key: env.ADMIN_KEY, action: "list" });
+  check(r.reporters && Object.values(r.reporters).every((x) => typeof x.filed === "number" && "games" in x), "reporters come with their stats");
+  root.rooms = root.rooms || {};
+  root.rooms.abcdef123456 = { p0: { uid: "a", name: "A" }, p1: { uid: "b", name: "B" }, moves: { m0: { a: 0, p: 1 } } };
+  r = await adminCall({ key: env.ADMIN_KEY, action: "room", room: "abcdef123456" });
+  check(r.room && r.room.moves.m0.p === 1, "admin can load a room for replay");
+  r = await adminCall({ key: "nope", action: "room", room: "abcdef123456" });
+  check(!!r.error, "room needs the admin key");
 }
 
 console.log(failures ? `\n${failures} FAILED` : "\nall server tests passed");

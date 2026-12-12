@@ -236,6 +236,61 @@ public final class Account {
     public static final String[] REPORT_KEYS = {"name", "cheat", "chat"};
     public static final String[] REPORT_LABELS = {"不当名字", "使用第三方程序", "不当聊天内容"};
 
+    /** A message from the game's admin: sent to this player alone, or to everyone (all = true). */
+    public static final class Mail {
+        public String id, title, body;
+        public long t;
+        public boolean read, all;
+    }
+
+    /** Inbox, newest first. Read and deleted marks live under mailRead/{uid}. */
+    public List<Mail> mail() throws IOException {
+        ensureSignedIn();
+        String me = b.uid();
+        Map<String, Object> mine = Json.obj(b.get("mail/" + me));
+        Map<String, Object> all = Json.obj(b.get("mailAll"));
+        Map<String, Object> marks = Json.obj(b.get("mailRead/" + me));
+        List<Mail> out = new ArrayList<>();
+        for (int k = 0; k < 2; k++) {
+            Map<String, Object> src = k == 0 ? mine : all;
+            if (src == null) continue;
+            for (Map.Entry<String, Object> e : src.entrySet()) {
+                Map<String, Object> m = Json.obj(e.getValue());
+                if (m == null) continue;
+                Object mark = marks != null ? marks.get(e.getKey()) : null;
+                if ("del".equals(mark)) continue;
+                Mail x = new Mail();
+                x.id = e.getKey();
+                x.title = Json.str(m.get("title"));
+                x.body = Json.str(m.get("body"));
+                x.t = (long) Json.num(m.get("t"), 0);
+                x.all = k == 1;
+                x.read = mark != null;
+                out.add(x);
+            }
+        }
+        java.util.Collections.sort(out, (p, q) -> Long.compare(q.t, p.t));
+        return out;
+    }
+
+    public int unreadMail() throws IOException {
+        int n = 0;
+        for (Mail m : mail()) if (!m.read) n++;
+        return n;
+    }
+
+    public void markRead(Mail m) throws IOException {
+        ensureSignedIn();
+        b.put("mailRead/" + b.uid() + "/" + m.id, true);
+        m.read = true;
+    }
+
+    public void deleteMail(Mail m) throws IOException {
+        ensureSignedIn();
+        if (!m.all) b.delete("mail/" + b.uid() + "/" + m.id);
+        b.put("mailRead/" + b.uid() + "/" + m.id, "del");
+    }
+
     public void report(String uid, String reason, String room, String text) throws IOException {
         call("/report", Json.map("target", uid, "reason", reason, "room", room == null ? "" : room,
                 "text", text == null ? "" : text));
