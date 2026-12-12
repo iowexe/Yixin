@@ -29,7 +29,7 @@ export function replayLib() {
   };
   World.prototype.shoot = function (angle, power, spinX, spinY) {
     this.pocketed = [];
-    const v = Math.max(0, Math.min(1, power)) * MAX_SPEED;
+    const v = Math.max(0, Math.min(1.2, power)) * MAX_SPEED;   // up to the strongest cue
     this.vx[0] = Math.cos(angle) * v; this.vy[0] = Math.sin(angle) * v;
     const f = spinY >= 0 ? 1 + 1.4 * spinY : 1 + 2.8 * spinY;
     this.wx = this.vx[0] * f; this.wy = this.vy[0] * f;

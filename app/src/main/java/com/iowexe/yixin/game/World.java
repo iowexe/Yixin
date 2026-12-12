@@ -16,6 +16,8 @@ public final class World {
     public static final int N = 16;
     public static final double DT = 1.0 / 120;
     public static final double MAX_SPEED = 5200;
+    /** Strongest cue's top power (Cues), as a multiple of MAX_SPEED. */
+    public static final double MAX_POWER = 1.2;
 
     private static final double FRICTION_A = 180;   // rolling deceleration, mm/s^2
     private static final double FRICTION_K = 0.45;  // speed-proportional drag, 1/s
@@ -94,7 +96,7 @@ public final class World {
      */
     public void shoot(double angle, double power, double spinX, double spinY) {
         resetEvents();
-        double v = Math.max(0, Math.min(1, power)) * MAX_SPEED;
+        double v = Math.max(0, Math.min(MAX_POWER, power)) * MAX_SPEED;
         // StrictMath gives bit-identical results on every phone, so both players simulate the same shot.
         vx[0] = StrictMath.cos(angle) * v;
         vy[0] = StrictMath.sin(angle) * v;
