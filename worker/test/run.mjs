@@ -171,5 +171,13 @@ await adminCall({ key: "adm", action: "ban", target: "uEEEEEEEEEEE" });
 r = await call("uEEEEEEEEEEE", "/queue", { mode: "casual" });
 check(r.status === 403, "banned player can't queue");
 
+// ---------------------------------------------------------------- version gate
+root.meta = { ...(root.meta || {}), version: { min: 30, url: "x" } };
+const vcall = async (v) => (await handle(new Request("https://w.example/queue", { method: "POST",
+  headers: { authorization: "Bearer test:uDDDDDDDDDDD", "x-app-version": String(v) }, body: JSON.stringify({ mode: "casual" }) }), env, fakeFetch)).status;
+check((await vcall(29)) === 426 && (await vcall(0)) === 426, "old or missing app version is refused");
+check((await vcall(30)) === 200, "current app version can queue");
+await call("uDDDDDDDDDDD", "/cancel", { mode: "casual" });
+
 console.log(failures ? `\n${failures} FAILED` : "\nall server tests passed");
 process.exit(failures ? 1 : 0);

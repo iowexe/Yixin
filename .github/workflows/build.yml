@@ -38,3 +38,14 @@ jobs:
           files: |
             Yixin-${{ github.run_number }}.apk
             Strike-${{ github.run_number }}.apk
+
+      - name: Require this version
+        env:
+          FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
+          DB: https://ball-91e2a-default-rtdb.asia-southeast1.firebasedatabase.app
+        run: |
+          secret=$(printf '%s' "$FIREBASE_DB_SECRET" | tr -d '[:space:]')
+          if [ -z "$secret" ]; then echo "no database secret, skipping"; exit 0; fi
+          n=${{ github.run_number }}
+          url="https://github.com/iowexe/Yixin/releases/download/build-$n/Yixin-$n.apk"
+          curl -s -X PUT --data "{\"min\":$n,\"url\":\"$url\"}" "$DB/meta/version.json?auth=$secret"

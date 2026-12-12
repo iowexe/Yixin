@@ -201,8 +201,79 @@ public class GameView extends View {
                         @Override public String load() { return prefs.getString("fbRefresh", null); }
                         @Override public void save(String t) { prefs.edit().putString("fbRefresh", t).apply(); }
                     }));
+            account.backend().appVersion = appVersion();
         }
         return account;
+    }
+
+    // ---------------------------------------------------------------- forced update
+
+    private boolean updateRequired;
+    private String updateUrl = "https://github.com/iowexe/Yixin/releases/latest";
+    private int updateTo;
+    private final RectF updateBtn = new RectF();
+
+    @SuppressWarnings("deprecation")
+    private int appVersion() {
+        try {
+            return getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /** Locks the game if the server says a newer version is required. */
+    private void checkVersion() {
+        final Account a = account();
+        if (a == null) return;
+        new Thread(() -> {
+            try {
+                a.ensureSignedIn();
+                Map<String, Object> v = Json.obj(a.backend().get("meta/version"));
+                if (v == null) return;
+                int min = (int) Json.num(v.get("min"), 0);
+                String url = Json.str(v.get("url"));
+                if (min > appVersion()) {
+                    post(() -> {
+                        updateRequired = true;
+                        updateTo = min;
+                        if (url != null) updateUrl = url;
+                        searching = false;
+                        invalidate();
+                    });
+                }
+            } catch (Exception ignored) {
+                // Offline: let them play.
+            }
+        }).start();
+    }
+
+    private void drawUpdate(Canvas c) {
+        fill.setShader(null);
+        fill.setColor(0xF0101318);
+        c.drawRect(0, 0, vw, vh, fill);
+        text.setTextAlign(Paint.Align.CENTER);
+        text.setColor(Color.WHITE);
+        text.setTextSize(vh * 0.075f);
+        c.drawText("发现新版本", vw / 2f, vh * 0.3f, text);
+        text.setColor(0xFFB0B8C8);
+        text.setTextSize(vh * 0.042f);
+        c.drawText("你的版本：" + appVersion() + "    最新版本：" + updateTo, vw / 2f, vh * 0.42f, text);
+        c.drawText("必须更新到最新版本才能继续游戏", vw / 2f, vh * 0.5f, text);
+        updateBtn.set(vw / 2f - vw * 0.14f, vh * 0.62f, vw / 2f + vw * 0.14f, vh * 0.76f);
+        button(c, updateBtn, "下载更新", 0xFF2E7D4F, 0xFF6FE39B);
+        text.setColor(0xFF7A8292);
+        text.setTextSize(vh * 0.032f);
+        c.drawText("下载完成后直接安装，会覆盖旧版本，资料不会消失", vw / 2f, vh * 0.86f, text);
+    }
+
+    private void openUpdate() {
+        try {
+            android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse(updateUrl));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+        } catch (Exception ignored) { }
     }
 
     private Account.Profile me() {
@@ -212,6 +283,7 @@ public class GameView extends View {
 
     /** On start: ask for a name the first time, then load the profile and keep presence fresh. */
     private void startAccount() {
+        checkVersion();
         if (prefs.getString("name", "").isEmpty()) {
             post(() -> askName(false));
         } else {
@@ -340,6 +412,7 @@ public class GameView extends View {
                 post(() -> {
                     if (online != holder[0]) return;
                     if (searching) searchStatus = t;
+                    if (t != null && t.contains("版本")) checkVersion();
                     else if (game != null) game.message = t;
                     invalidate();
                 });
@@ -801,6 +874,7 @@ public class GameView extends View {
             if (phase == OVER) drawOver(c);
         }
         if (searching) drawSearching(c);
+        if (updateRequired) drawUpdate(c);
         if (needsFrame()) postInvalidateOnAnimation();
         else if (searching) postInvalidateDelayed(300);
     }
@@ -1908,6 +1982,10 @@ public class GameView extends View {
     private boolean handleTouch(MotionEvent e) {
         float x = e.getX(), y = e.getY();
         int act = e.getActionMasked();
+        if (updateRequired) {
+            if (act == MotionEvent.ACTION_UP && updateBtn.contains(x, y)) openUpdate();
+            return true;
+        }
 
         if (searching) {
             if (act == MotionEvent.ACTION_UP && cancelSearchBtn.contains(x, y)) cancelSearch();

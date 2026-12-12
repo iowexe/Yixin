@@ -29,6 +29,8 @@ public final class FirebaseBackend implements Backend {
     private volatile String idToken, uid, refreshToken;
     private volatile long expiresAt;
     private volatile long clockOffset;
+    /** This app's version code, sent to our server so outdated versions can be refused. */
+    public volatile int appVersion;
 
     public FirebaseBackend(String apiKey, String databaseUrl, Store store) {
         this.apiKey = apiKey;
@@ -121,6 +123,7 @@ public final class FirebaseBackend implements Backend {
             c.setConnectTimeout(10_000);
             c.setReadTimeout(20_000);
             c.setRequestProperty("Authorization", "Bearer " + token());
+            c.setRequestProperty("X-App-Version", String.valueOf(appVersion));
             c.setRequestProperty("Content-Type", "application/json");
             c.setDoOutput(true);
             byte[] b = Json.stringify(body).getBytes(StandardCharsets.UTF_8);

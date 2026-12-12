@@ -151,6 +151,11 @@ async function register(db, uid, body, now) {
   return profile;
 }
 
+async function checkVersion(db, appVersion) {
+  const v = (await db.get("meta/version")) || {};
+  if (v.min && !(appVersion >= v.min)) throw new HttpError(426, "你的游戏版本太旧，请更新到最新版本");
+}
+
 async function queue(db, uid, body, now) {
   const mode = body.mode === "ranked" ? "ranked" : "casual";
   const mod = (await db.get(`users/${uid}/mod`)) || {};
@@ -411,7 +416,9 @@ export async function handle(req, env, fetchImpl = fetch) {
     const uid = await verifyToken(auth.replace(/^Bearer\s+/i, ""), env, fetchImpl);
     switch (url.pathname) {
       case "/register": return json(await register(db, uid, body, now));
-      case "/queue": return json(await queue(db, uid, body, now));
+      case "/queue":
+        await checkVersion(db, Number(req.headers.get("x-app-version")) || 0);
+        return json(await queue(db, uid, body, now));
       case "/cancel": return json(await cancel(db, uid, body));
       case "/result": return json(await result(db, uid, body, now));
       case "/report": return json(await report(db, uid, body, now));
