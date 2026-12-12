@@ -62,6 +62,7 @@ final class BallRenderer {
     void setRadius(float r) {
         if (r == radius) return;
         radius = r;
+        if (shadow != null) { shadow.recycle(); shadow = null; }
         size = (int) Math.ceil(2 * r) + 2;
         buf = new int[size * size];
         for (int i = 0; i < World.N; i++) {
@@ -136,6 +137,42 @@ final class BallRenderer {
         text.setAlpha(255);
     }
 
+    private static double smooth(double v) {
+        if (v <= -0.5) return 0;
+        if (v >= 0.5) return 1;
+        double t = v + 0.5;
+        return t * t * (3 - 2 * t);
+    }
+
+    private static double mix(double a, double b, double t) {
+        return a + (b - a) * t;
+    }
+
+    private Bitmap shadow;
+    private int shadowSize;
+
+    /** Soft contact shadow, cast down and to the right of the lamp. */
+    void drawShadow(Canvas c, float cx, float cy, int alpha) {
+        if (shadow == null) {
+            shadowSize = (int) Math.ceil(radius * 3.2f);
+            int[] px = new int[shadowSize * shadowSize];
+            double c0 = shadowSize / 2.0;
+            for (int y = 0; y < shadowSize; y++) {
+                for (int x = 0; x < shadowSize; x++) {
+                    double dx = (x + 0.5 - c0) / radius, dy = (y + 0.5 - c0) / radius;
+                    double d = Math.sqrt(dx * dx / 1.1 + dy * dy);
+                    double a = 0.5 * Math.max(0, Math.min(1, (1.35 - d) / 0.6));
+                    a = a * a * (3 - 2 * a) * 1.15;
+                    px[y * shadowSize + x] = ((int) (Math.min(1, a) * 255) << 24);
+                }
+            }
+            shadow = Bitmap.createBitmap(shadowSize, shadowSize, Bitmap.Config.ARGB_8888);
+            shadow.setPixels(px, 0, shadowSize, 0, 0, shadowSize, shadowSize);
+        }
+        bmpPaint.setAlpha(alpha);
+        c.drawBitmap(shadow, cx + radius * 0.28f - shadowSize / 2f, cy + radius * 0.4f - shadowSize / 2f, bmpPaint);
+    }
+
     private void render(int id) {
         double[] a = m[id];
         double r = radius;
@@ -154,23 +191,33 @@ final class BallRenderer {
                 double Z = -Math.sqrt(Math.max(0, 1 - d2));
                 double lx = a[0] * X + a[3] * Y + a[6] * Z;
                 double lz = a[2] * X + a[5] * Y + a[8] * Z;
-                int cr, cg, cb;
+                double cr, cg, cb;
+                // Soft boundaries between the colour and the white parts (no jagged pixels).
+                double aw = 1.2 / r;
                 if (cue) {
-                    boolean dot = Math.abs(lz) > 0.975;
-                    cr = dot ? 0xD0 : 0xF4; cg = dot ? 0x20 : 0xF1; cb = dot ? 0x20 : 0xE6;
-                } else if (Math.abs(lz) > 0.88 || (stripe && Math.abs(lx) > 0.55)) {
-                    cr = 0xF6; cg = 0xF3; cb = 0xEA;
+                    double dot = smooth((Math.abs(lz) - 0.972) / aw);
+                    cr = mix(0xF4, 0xC8, dot); cg = mix(0xF1, 0x1E, dot); cb = mix(0xE6, 0x1E, dot);
                 } else {
-                    cr = br; cg = bg; cb = bb;
+                    double white = smooth((Math.abs(lz) - 0.88) / aw);
+                    if (stripe) white = Math.max(white, smooth((Math.abs(lx) - 0.55) / aw));
+                    cr = mix(br, 0xF6, white); cg = mix(bg, 0xF3, white); cb = mix(bb, 0xEA, white);
                 }
                 double diff = Math.max(0, X * LX + Y * LY + Z * LZ);
-                double shade = 0.38 + 0.72 * diff;
+                double shade = 0.34 + 0.76 * diff;
                 double sp = Math.max(0, X * HX + Y * HY + Z * HZ);
-                sp *= sp; sp *= sp; sp *= sp; sp *= sp; sp *= sp;
-                double spec = sp * 0.65 * 255;
-                int rr = (int) Math.min(255, cr * shade + spec);
-                int gg = (int) Math.min(255, cg * shade + spec);
-                int bl = (int) Math.min(255, cb * shade + spec);
+                sp *= sp; sp *= sp; sp *= sp; sp *= sp; sp *= sp; sp *= sp;
+                // Mirror image of the rectangular lamp above the table.
+                double rxv = -2 * Z * X, ryv = -2 * Z * Y;
+                double win = smooth((0.17 - Math.abs(rxv + 0.36)) / 0.05) * smooth((0.11 - Math.abs(ryv + 0.52)) / 0.04);
+                double spec = (sp * 0.55 + win * 0.62) * 255;
+                // Glancing edges reflect the room above and the green cloth below.
+                double fres = 1 + Z;
+                fres = fres * fres * fres;
+                double up = Math.max(0, -Y), down = Math.max(0, Y);
+                double er = fres * (30 * up + 8 * down), eg = fres * (30 * up + 38 * down), eb = fres * (30 * up + 18 * down);
+                int rr = (int) Math.min(255, cr * shade + spec + er);
+                int gg = (int) Math.min(255, cg * shade + spec + eg);
+                int bl = (int) Math.min(255, cb * shade + spec + eb);
                 int alpha = (int) (Math.min(1, edge) * 255);
                 buf[idx] = (alpha << 24) | (rr << 16) | (gg << 8) | bl;
             }

@@ -10,6 +10,7 @@ import static com.iowexe.yixin.game.Table.W;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.DashPathEffect;
@@ -120,8 +121,11 @@ public class GameView extends View {
     private final Paint dash = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
 
+    private final Sfx sfx;
+
     public GameView(Context ctx) {
         super(ctx);
+        sfx = new Sfx(ctx);
         dp = ctx.getResources().getDisplayMetrics().density;
         prefs = ctx.getSharedPreferences("yixin", Context.MODE_PRIVATE);
         level = prefs.getInt("level", 3);
@@ -678,6 +682,7 @@ public class GameView extends View {
             online.sendMove(moveCount, GameSync.move(aim, power, spinX, spinY,
                     game.w.x[0], game.w.y[0], shotCalled));
         }
+        sfx.cue(power);
         game.beginShot(aim, power, spinX, spinY);
         spinX = spinY = 0;
         lastNs = 0;
@@ -776,6 +781,7 @@ public class GameView extends View {
         if (phase == MOVING) {
             acc += dt;
             int guard = 0;
+            game.w.sounds = sfx;
             while (acc >= World.DT && guard < 30 && game.w.moving()) {
                 game.w.step();
                 acc -= World.DT;
@@ -805,6 +811,7 @@ public class GameView extends View {
             } else {
                 aim = aiShot.angle;
                 shotCalled = aiShot.called;
+                sfx.cue(aiShot.power);
                 game.beginShot(aiShot.angle, aiShot.power, aiShot.spinX, aiShot.spinY);
                 power = 0;
                 acc = 0;
@@ -1236,43 +1243,43 @@ public class GameView extends View {
         if (e.getActionMasked() != MotionEvent.ACTION_UP) return true;
         float x = e.getX(), y = e.getY();
         final Account a = account();
-        if (ovClose.contains(x, y) || !ovPanel.contains(x, y)) {
+        if (tap(ovClose, x, y) || !tap(ovPanel, x, y)) {
             overlay = OV_NONE;
             return true;
         }
         if (a == null) return true;
         if (overlay == OV_PROFILE && shown != null) {
             final Account.Profile p = shown;
-            if (shownIsMe && ovA.contains(x, y)) {
+            if (shownIsMe && tap(ovA, x, y)) {
                 overlay = OV_NONE;
                 askName(true);
-            } else if (!shownIsMe && ovA.contains(x, y)) {
+            } else if (!shownIsMe && tap(ovA, x, y)) {
                 final boolean was = shownIsFriend;
                 load(io(() -> {
                     if (was) a.unfriend(p.uid);
                     else a.request(p.uid);
                     post(() -> { shownIsFriend = false; overlayStatus = was ? "已删除好友" : "已送出好友邀请"; });
                 }));
-            } else if (!shownIsMe && ovB.contains(x, y)) {
+            } else if (!shownIsMe && tap(ovB, x, y)) {
                 askReport(p);
             }
         } else if (overlay == OV_BOARD) {
-            if (ovPrev.contains(x, y)) boardPage--;
-            else if (ovNext.contains(x, y)) boardPage++;
+            if (tap(ovPrev, x, y)) boardPage--;
+            else if (tap(ovNext, x, y)) boardPage++;
             else {
                 for (int i = 0; i < ovRows.size(); i++) {
-                    if (ovRows.get(i).contains(x, y)) { openProfile(board.get(boardPage * 10 + i).uid); break; }
+                    if (tap(ovRows.get(i), x, y)) { openProfile(board.get(boardPage * 10 + i).uid); break; }
                 }
             }
         } else if (overlay == OV_FRIENDS) {
-            if (ovA.contains(x, y)) { askFriendCode(); return true; }
+            if (tap(ovA, x, y)) { askFriendCode(); return true; }
             for (int i = 0; i < ovAccept.size(); i++) {
                 final Account.Profile q = reqList.get(i);
-                if (ovAccept.get(i).contains(x, y)) { load(io(() -> { a.accept(q.uid); post(this::openFriends); })); return true; }
-                if (ovDecline.get(i).contains(x, y)) { load(io(() -> { a.decline(q.uid); post(this::openFriends); })); return true; }
+                if (tap(ovAccept.get(i), x, y)) { load(io(() -> { a.accept(q.uid); post(this::openFriends); })); return true; }
+                if (tap(ovDecline.get(i), x, y)) { load(io(() -> { a.decline(q.uid); post(this::openFriends); })); return true; }
             }
             for (int i = 0; i < ovRows.size() && i < friendList.size(); i++) {
-                if (ovRows.get(i).contains(x, y)) { openProfile(friendList.get(i).uid); return true; }
+                if (tap(ovRows.get(i), x, y)) { openProfile(friendList.get(i).uid); return true; }
             }
         }
         return true;
@@ -1393,38 +1400,90 @@ public class GameView extends View {
     }
 
     private void drawTableStatic(Canvas c) {
-        // Wooden rail
         float railR = (float) (RAIL * sc * 0.55);
+
+        // Mahogany rail with mitred grain, then varnish sheen and bevels.
+        Bitmap wood = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
+        wood.setPixels(Textures.rail(vw, vh, tableLeft, tableTop, tableRight, tableBottom, railR, dp),
+                0, vw, 0, 0, vw, vh);
+        c.drawBitmap(wood, 0, 0, null);
+        wood.recycle();
         fill.setShader(new LinearGradient(0, tableTop, 0, tableBottom,
-                new int[]{0xFF8A5530, 0xFF6B3E1E, 0xFF4E2B13}, null, Shader.TileMode.CLAMP));
+                new int[]{0x38FFFFFF, 0x00FFFFFF, 0x00000000, 0x30000000},
+                new float[]{0f, 0.06f, 0.9f, 1f}, Shader.TileMode.CLAMP));
         c.drawRoundRect(tableLeft, tableTop, tableRight, tableBottom, railR, railR, fill);
         fill.setShader(null);
-        stroke.setColor(0x40000000);
-        stroke.setStrokeWidth(2 * dp);
-        c.drawRoundRect(tableLeft + dp, tableTop + dp, tableRight - dp, tableBottom - dp, railR, railR, stroke);
+        stroke.setColor(0x55FFE0B0);
+        stroke.setStrokeWidth(1 * dp);
+        c.drawRoundRect(tableLeft + 1.5f * dp, tableTop + 1.5f * dp, tableRight - 1.5f * dp, tableBottom - 1.5f * dp,
+                railR, railR, stroke);
+        stroke.setColor(0x80000000);
+        stroke.setStrokeWidth(1.5f * dp);
+        c.drawRoundRect(tableLeft, tableTop, tableRight, tableBottom, railR, railR, stroke);
+        // Inner edge where the rail meets the cushion.
+        double ie = CUSH + 4;
+        stroke.setColor(0x66000000);
+        stroke.setStrokeWidth(2.5f * dp);
+        c.drawRect(sx(-ie), sy(-ie), sx(W + ie), sy(H + ie), stroke);
+        stroke.setColor(0x30FFD9A0);
+        stroke.setStrokeWidth(1 * dp);
+        c.drawRect(sx(-ie) - 2 * dp, sy(-ie) - 2 * dp, sx(W + ie) + 2 * dp, sy(H + ie) + 2 * dp, stroke);
 
-        // Pocket holes, darker towards the bottom to look deep
+        // Leather pocket shells over the rail, then the deep holes.
         for (int k = 0; k < 6; k++) {
             float hx = sx(HOLE[k][0]), hy = sy(HOLE[k][1]), hr = (float) (HOLE_R[k] * sc);
+            c.save();
+            path.reset();
+            path.addCircle(hx, hy, hr * 1.42f, Path.Direction.CW);
+            c.clipRect(new RectF(tableLeft, tableTop, tableRight, tableBottom));
+            fill.setShader(new RadialGradient(hx - hr * 0.35f, hy - hr * 0.45f, hr * 1.9f,
+                    new int[]{0xFF4A3A2C, 0xFF261C14, 0xFF120D09},
+                    new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+            c.drawPath(path, fill);
+            fill.setShader(null);
+            stroke.setColor(0x50000000);
+            stroke.setStrokeWidth(1.2f * dp);
+            c.drawCircle(hx, hy, hr * 1.42f, stroke);
+            c.restore();
+
             fill.setShader(new RadialGradient(hx, hy, hr * 1.15f,
-                    new int[]{0xFF000000, 0xFF060606, 0xFF2A2A2A},
-                    new float[]{0f, 0.62f, 1f}, Shader.TileMode.CLAMP));
+                    new int[]{0xFF000000, 0xFF050505, 0xFF262626},
+                    new float[]{0f, 0.6f, 1f}, Shader.TileMode.CLAMP));
             c.drawPath(holePath(k), fill);
             fill.setShader(null);
-            stroke.setColor(0xFF1A1208);
-            stroke.setStrokeWidth((float) (6 * sc));
+            stroke.setColor(0xFF0A0806);
+            stroke.setStrokeWidth((float) (5 * sc));
             c.drawCircle(hx, hy, hr, stroke);
+            stroke.setColor(0x26FFFFFF);
+            stroke.setStrokeWidth(1 * dp);
+            c.drawCircle(hx, hy, hr + 2.5f * (float) sc, stroke);
         }
 
-        // Felt, with the corners cut off at the pocket mouths
+        // Cloth: woven texture under a soft overhead light.
+        if (feltShader == null) {
+            int n = 256;
+            Bitmap tile = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+            tile.setPixels(Textures.feltTile(n), 0, n, 0, 0, n, n);
+            feltShader = new BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+        }
         Path felt = poly(JAW_C, 0, W - JAW_C, 0, W, JAW_C, W, H - JAW_C,
                 W - JAW_C, H, JAW_C, H, 0, H - JAW_C, 0, JAW_C);
-        fill.setShader(new RadialGradient(sx(W / 2), sy(H / 2), (float) (W * sc * 0.6),
-                0xFF23874F, 0xFF176538, Shader.TileMode.CLAMP));
+        fill.setShader(feltShader);
+        c.drawPath(felt, fill);
+        fill.setShader(new RadialGradient(sx(W / 2), sy(H / 2), (float) (W * sc * 0.62),
+                new int[]{0x2A6CF0A0, 0x0A40C080, 0x00000000, 0x48000000},
+                new float[]{0f, 0.35f, 0.6f, 1f}, Shader.TileMode.CLAMP));
         c.drawPath(felt, fill);
         fill.setShader(null);
 
-        // Cushions, angled into each pocket
+        // The cushions cast a soft shadow onto the cloth.
+        float sh = (float) (22 * sc);
+        shadeStrip(c, sx(0), sy(0), sx(W), sy(0) + sh, 0, 1);
+        shadeStrip(c, sx(0), sy(H) - sh, sx(W), sy(H), 0, -1);
+        shadeStrip(c, sx(0), sy(0), sx(0) + sh, sy(H), 1, 0);
+        shadeStrip(c, sx(W) - sh, sy(0), sx(W), sy(H), -1, 0);
+
+        // Cushions, angled into each pocket: cloth-covered rubber, darker as it turns away.
         double t = CUSH, mc = JAW_C, ms = JAW_S;
         Path[] cushions = {
                 poly(mc, 0, W / 2 - ms, 0, W / 2 - ms + 6, -t, mc - t, -t),
@@ -1434,9 +1493,26 @@ public class GameView extends View {
                 poly(0, mc, 0, H - mc, -t, H - mc + t, -t, mc - t),
                 poly(W, mc, W, H - mc, W + t, H - mc + t, W + t, mc - t),
         };
-        fill.setColor(0xFF125A33);
-        for (Path p : cushions) c.drawPath(p, fill);
-        stroke.setColor(0xFF2E9E5E);
+        float[][] cushDir = {{0, -1}, {0, -1}, {0, 1}, {0, 1}, {-1, 0}, {1, 0}};
+        for (int i = 0; i < cushions.length; i++) {
+            fill.setShader(feltShader);
+            c.drawPath(cushions[i], fill);
+            // Nose (next to the cloth) catches light, the back is in shade.
+            float nx0, ny0, nx1, ny1;
+            if (cushDir[i][1] != 0) {
+                float y0 = sy(cushDir[i][1] < 0 ? 0 : H);
+                nx0 = 0; nx1 = 0; ny0 = y0; ny1 = y0 + cushDir[i][1] * (float) (t * sc);
+            } else {
+                float x0 = sx(cushDir[i][0] < 0 ? 0 : W);
+                ny0 = 0; ny1 = 0; nx0 = x0; nx1 = x0 + cushDir[i][0] * (float) (t * sc);
+            }
+            fill.setShader(new LinearGradient(nx0, ny0, nx1, ny1,
+                    new int[]{0x1AFFFFFF, 0x30000000, 0x70000000},
+                    new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+            c.drawPath(cushions[i], fill);
+        }
+        fill.setShader(null);
+        stroke.setColor(0x7048C080);
         stroke.setStrokeWidth(1.2f * dp);
         c.drawLine(sx(mc), sy(0), sx(W / 2 - ms), sy(0), stroke);
         c.drawLine(sx(W / 2 + ms), sy(0), sx(W - mc), sy(0), stroke);
@@ -1445,26 +1521,53 @@ public class GameView extends View {
         c.drawLine(sx(0), sy(mc), sx(0), sy(H - mc), stroke);
         c.drawLine(sx(W), sy(mc), sx(W), sy(H - mc), stroke);
 
-        // Diamonds
-        fill.setColor(0xFFE8DCC0);
-        float dr = 2.2f * dp;
+        // Mother-of-pearl diamond sights.
         double dm = (RAIL + CUSH) / 2;
         for (int i = 1; i < 8; i++) {
             if (i == 4) continue;
-            c.drawCircle(sx(W * i / 8), sy(-dm), dr, fill);
-            c.drawCircle(sx(W * i / 8), sy(H + dm), dr, fill);
+            drawSight(c, sx(W * i / 8), sy(-dm));
+            drawSight(c, sx(W * i / 8), sy(H + dm));
         }
         for (int i = 1; i < 4; i++) {
-            c.drawCircle(sx(-dm), sy(H * i / 4), dr, fill);
-            c.drawCircle(sx(W + dm), sy(H * i / 4), dr, fill);
+            drawSight(c, sx(-dm), sy(H * i / 4));
+            drawSight(c, sx(W + dm), sy(H * i / 4));
         }
 
         // Head string and foot spot
-        stroke.setColor(0x33FFFFFF);
+        stroke.setColor(0x26FFFFFF);
         stroke.setStrokeWidth(1 * dp);
         c.drawLine(sx(HEAD_X), sy(0), sx(HEAD_X), sy(H), stroke);
         fill.setColor(0x55FFFFFF);
         c.drawCircle(sx(Table.FOOT_X), sy(H / 2), 2 * dp, fill);
+    }
+
+    private BitmapShader feltShader;
+
+    /** A shadow that fades away from the edge on the side (dx, dy) points from. */
+    private void shadeStrip(Canvas c, float l, float t, float r, float b, int dx, int dy) {
+        float x0 = dx > 0 ? l : r, x1 = dx > 0 ? r : l, y0 = dy > 0 ? t : b, y1 = dy > 0 ? b : t;
+        if (dx == 0) { x0 = x1 = l; }
+        if (dy == 0) { y0 = y1 = t; }
+        fill.setShader(new LinearGradient(x0, y0, x1, y1, 0x58000000, 0x00000000, Shader.TileMode.CLAMP));
+        c.drawRect(l, t, r, b, fill);
+        fill.setShader(null);
+    }
+
+    private void drawSight(Canvas c, float x, float y) {
+        float k = 3.2f * dp;
+        path.reset();
+        path.moveTo(x, y - k);
+        path.lineTo(x + k * 0.62f, y);
+        path.lineTo(x, y + k);
+        path.lineTo(x - k * 0.62f, y);
+        path.close();
+        fill.setShader(new RadialGradient(x - k * 0.25f, y - k * 0.35f, k * 1.3f,
+                new int[]{0xFFFFFFFF, 0xFFE6DFD0, 0xFFA8B4C0}, new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+        c.drawPath(path, fill);
+        fill.setShader(null);
+        stroke.setColor(0x80000000);
+        stroke.setStrokeWidth(0.8f * dp);
+        c.drawPath(path, stroke);
     }
 
     /** Balls that just dropped slide into the hole and shrink, clipped to the pocket. */
@@ -1505,11 +1608,9 @@ public class GameView extends View {
 
     private void drawBalls(Canvas c) {
         float r = (float) (R * sc);
-        fill.setShader(null);
-        fill.setColor(0x55000000);
         for (int i = 0; i < World.N; i++) {
             if (!game.w.on[i]) continue;
-            c.drawCircle(sx(game.w.x[i]) + r * 0.15f, sy(game.w.y[i]) + r * 0.22f, r, fill);
+            balls.drawShadow(c, sx(game.w.x[i]), sy(game.w.y[i]), 255);
         }
         for (int i = World.N - 1; i >= 0; i--) {
             if (!game.w.on[i]) continue;
@@ -1611,28 +1712,100 @@ public class GameView extends View {
         double tipX = bx - dx * start, tipY = by - dy * start;
         double endX = bx - dx * (start + len), endY = by - dy * (start + len);
         double nx = -dy, ny = dx;
-        double wTip = 6.5, wEnd = 15;
+        cueDir[0] = dx; cueDir[1] = dy; cueDir[2] = nx; cueDir[3] = ny;
+        cueDir[4] = tipX; cueDir[5] = tipY; cueDir[6] = len;
 
-        path.reset();
-        path.moveTo(sx(tipX + nx * wTip), sy(tipY + ny * wTip));
-        path.lineTo(sx(endX + nx * wEnd), sy(endY + ny * wEnd));
-        path.lineTo(sx(endX - nx * wEnd), sy(endY - ny * wEnd));
-        path.lineTo(sx(tipX - nx * wTip), sy(tipY - ny * wTip));
-        path.close();
-        fill.setShader(new LinearGradient(sx(tipX), sy(tipY), sx(endX), sy(endY),
-                new int[]{0xFFF3E2C0, 0xFFE0B97A, 0xFF8A4F22, 0xFF2B1A10},
-                new float[]{0f, 0.55f, 0.72f, 1f}, Shader.TileMode.CLAMP));
-        c.drawPath(path, fill);
+        // Shadow on the cloth, offset away from the lamp.
+        float ox = (float) (16 * sc), oy = (float) (24 * sc);
+        c.save();
+        c.translate(ox, oy);
+        fill.setColor(0x38000000);
+        c.drawPath(cueQuad(0, len), fill);
+        c.restore();
+
+        cueSeg(c, 0, 7, 0xFF3D72B8);                 // chalked tip
+        cueSeg(c, 7, 24, 0xFFF3EFE3);                // ferrule
+        // Maple shaft, warming in tone towards the joint.
+        fill.setShader(new LinearGradient(sx(cueAt(24, 0)[0]), sy(cueAt(24, 0)[1]), sx(cueAt(700, 0)[0]), sy(cueAt(700, 0)[1]),
+                0xFFF0DDB4, 0xFFD8B27A, Shader.TileMode.CLAMP));
+        c.drawPath(cueQuad(24, 700), fill);
         fill.setShader(null);
-        // Ferrule and tip
-        fill.setColor(0xFFF8F8F8);
-        double fx = bx - dx * (start + 22), fy = by - dy * (start + 22);
-        stroke.setColor(0xFFF8F8F8);
-        stroke.setStrokeWidth((float) (2 * wTip * sc));
-        c.drawLine(sx(tipX), sy(tipY), sx(fx), sy(fy), stroke);
-        stroke.setColor(0xFF3A6FB0);
-        double t2x = bx - dx * (start + 7), t2y = by - dy * (start + 7);
-        c.drawLine(sx(tipX), sy(tipY), sx(t2x), sy(t2y), stroke);
+        cueSeg(c, 700, 712, 0xFFC9A44C);             // brass joint collar
+        cueSeg(c, 712, 717, 0xFF101010);
+        cueSeg(c, 717, 728, 0xFFC9A44C);
+        cueSeg(c, 728, 1050, 0xFF2A170E);            // ebony forearm
+        // Maple point inlaid into the forearm, with black veneer.
+        double[] p0 = cueAt(830, 0), p1 = cueAt(1050, 0.62), p2 = cueAt(1050, -0.62);
+        path.reset();
+        path.moveTo(sx(p0[0]), sy(p0[1]));
+        path.lineTo(sx(p1[0]), sy(p1[1]));
+        path.lineTo(sx(p2[0]), sy(p2[1]));
+        path.close();
+        fill.setColor(0xFFDCB67E);
+        c.drawPath(path, fill);
+        stroke.setColor(0xFF0A0A0A);
+        stroke.setStrokeWidth((float) (1.6 * sc));
+        c.drawPath(path, stroke);
+        cueSeg(c, 1050, 1054, 0xFF0A0A0A);
+        cueSeg(c, 1054, 1064, 0xFFEDE5D0);           // ivory ring
+        cueSeg(c, 1064, 1068, 0xFF0A0A0A);
+        cueSeg(c, 1068, 1300, 0xFF1D1D20);           // linen wrap
+        c.save();
+        c.clipPath(cueQuad(1068, 1300));
+        stroke.setColor(0x2EFFFFFF);
+        stroke.setStrokeWidth(Math.max(1f, (float) (1.2 * sc)));
+        for (double d = 1068; d < 1300; d += 9) {
+            double[] a1 = cueAt(d, 1.2), b1 = cueAt(d + 14, -1.2), b2 = cueAt(d + 14, 1.2), a2 = cueAt(d, -1.2);
+            c.drawLine(sx(a1[0]), sy(a1[1]), sx(b1[0]), sy(b1[1]), stroke);
+            c.drawLine(sx(a2[0]), sy(a2[1]), sx(b2[0]), sy(b2[1]), stroke);
+        }
+        c.restore();
+        cueSeg(c, 1300, 1304, 0xFF0A0A0A);
+        cueSeg(c, 1304, 1314, 0xFFEDE5D0);
+        cueSeg(c, 1314, 1438, 0xFF4A2414);           // rosewood butt sleeve
+        cueSeg(c, 1438, len, 0xFF0B0B0B);            // rubber bumper
+
+        // Round it: light along one side, shade along the other, in short sections
+        // so the gradient follows the taper.
+        for (int k = 0; k < 10; k++) {
+            double d0 = len * k / 10, d1 = len * (k + 1) / 10, dm = (d0 + d1) / 2;
+            double[] e0 = cueAt(dm, 1), e1 = cueAt(dm, -1);
+            fill.setShader(new LinearGradient(sx(e0[0]), sy(e0[1]), sx(e1[0]), sy(e1[1]),
+                    new int[]{0x80000000, 0x18000000, 0x60FFFFFF, 0x00FFFFFF, 0x20000000, 0x90000000},
+                    new float[]{0f, 0.14f, 0.3f, 0.45f, 0.7f, 1f}, Shader.TileMode.CLAMP));
+            c.drawPath(cueQuad(d0, d1 + 0.5), fill);
+        }
+        fill.setShader(null);
+    }
+
+    /** Cue geometry: direction (dx, dy), side normal (nx, ny), tip point and length. */
+    private final double[] cueDir = new double[7];
+
+    private double cueHalfWidth(double d) {
+        return 6.5 + (15 - 6.5) * d / cueDir[6];
+    }
+
+    /** Table point at distance d back from the tip, side s (-1..1) across the width. */
+    private double[] cueAt(double d, double side) {
+        double w = cueHalfWidth(d) * side;
+        return new double[]{cueDir[4] - cueDir[0] * d + cueDir[2] * w, cueDir[5] - cueDir[1] * d + cueDir[3] * w};
+    }
+
+    private Path cueQuad(double d0, double d1) {
+        double[] a = cueAt(d0, 1), b = cueAt(d1, 1), c2 = cueAt(d1, -1), e = cueAt(d0, -1);
+        Path p = new Path();
+        p.moveTo(sx(a[0]), sy(a[1]));
+        p.lineTo(sx(b[0]), sy(b[1]));
+        p.lineTo(sx(c2[0]), sy(c2[1]));
+        p.lineTo(sx(e[0]), sy(e[1]));
+        p.close();
+        return p;
+    }
+
+    private void cueSeg(Canvas c, double d0, double d1, int color) {
+        fill.setShader(null);
+        fill.setColor(color);
+        c.drawPath(cueQuad(d0, d1 + 0.4), fill);
     }
 
     private void drawHud(Canvas c) {
@@ -1857,8 +2030,8 @@ public class GameView extends View {
                 break;
             case MotionEvent.ACTION_UP:
                 if (touchMode == T_SPIN_TAP) {
-                    if (spinResetBtn.contains(x, y)) { spinX = spinY = 0; }
-                    else if (spinOkBtn.contains(x, y) || !inBall) spinOpen = false;
+                    if (tap(spinResetBtn, x, y)) { spinX = spinY = 0; }
+                    else if (tap(spinOkBtn, x, y) || !inBall) spinOpen = false;
                 }
                 touchMode = T_NONE;
                 break;
@@ -1971,8 +2144,28 @@ public class GameView extends View {
 
     // ---------------------------------------------------------------- input
 
+    // A button counts only if the finger went down on it and lifted on it.
+    private float tapDownX = -1, tapDownY = -1;
+
+    private boolean tap(RectF r, float x, float y) {
+        return r.contains(x, y) && r.contains(tapDownX, tapDownY);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        sfx.muted = true;
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        sfx.muted = false;
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { tapDownX = e.getX(); tapDownY = e.getY(); }
         boolean r = handleTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_MOVE || e.getActionMasked() == MotionEvent.ACTION_DOWN) sendAim();
         invalidate();
@@ -1983,18 +2176,18 @@ public class GameView extends View {
         float x = e.getX(), y = e.getY();
         int act = e.getActionMasked();
         if (updateRequired) {
-            if (act == MotionEvent.ACTION_UP && updateBtn.contains(x, y)) openUpdate();
+            if (act == MotionEvent.ACTION_UP && tap(updateBtn, x, y)) openUpdate();
             return true;
         }
 
         if (searching) {
-            if (act == MotionEvent.ACTION_UP && cancelSearchBtn.contains(x, y)) cancelSearch();
+            if (act == MotionEvent.ACTION_UP && tap(cancelSearchBtn, x, y)) cancelSearch();
             return true;
         }
         if (leaveConfirm) {
             if (act == MotionEvent.ACTION_UP) {
-                if (leaveYes.contains(x, y)) forfeit();
-                else if (leaveNo.contains(x, y)) leaveConfirm = false;
+                if (tap(leaveYes, x, y)) forfeit();
+                else if (tap(leaveNo, x, y)) leaveConfirm = false;
             }
             return true;
         }
@@ -2004,23 +2197,23 @@ public class GameView extends View {
         if (screen == MENU) {
             if (act == MotionEvent.ACTION_UP) {
                 for (int i = 0; i < 5; i++) {
-                    if (levelBtns[i].contains(x, y)) {
+                    if (tap(levelBtns[i], x, y)) {
                         level = i + 1;
                         prefs.edit().putInt("level", level).apply();
                     }
                 }
-                if (continueBtn.contains(x, y) && gameInProgress()) {
+                if (tap(continueBtn, x, y) && gameInProgress()) {
                     screen = PLAY;
                     lastNs = 0;
-                } else if (meBtn.contains(x, y)) {
+                } else if (tap(meBtn, x, y)) {
                     openProfile(null);
-                } else if (rankBtn.contains(x, y)) {
+                } else if (tap(rankBtn, x, y)) {
                     openBoard();
-                } else if (friendsBtn.contains(x, y)) {
+                } else if (tap(friendsBtn, x, y)) {
                     openFriends();
                 } else {
                     for (int i = 0; i < 4; i++) {
-                        if (!modeBtns[i].contains(x, y)) continue;
+                        if (!tap(modeBtns[i], x, y)) continue;
                         if (onlineGame && gameInProgress()) {
                             leaveConfirm = true;
                             screen = PLAY;
@@ -2034,31 +2227,31 @@ public class GameView extends View {
 
         if (phase == OVER) {
             if (act == MotionEvent.ACTION_UP) {
-                if (againBtn.contains(x, y)) {
+                if (tap(againBtn, x, y)) {
                     if (onlineOver()) startSearch(mode);
                     else if ("solo".equals(mode)) startSolo();
                     else {
                         breaker = 1 - breaker;
                         newGame();
                     }
-                } else if (overMenuBtn.contains(x, y)) {
+                } else if (tap(overMenuBtn, x, y)) {
                     screen = MENU;
                 }
             }
             return true;
         }
 
-        if (act == MotionEvent.ACTION_DOWN && menuBtn.contains(x, y)) {
+        if (act == MotionEvent.ACTION_DOWN && tap(menuBtn, x, y)) {
             touchMode = T_NONE;
             if (onlineGame) leaveConfirm = true;
             else screen = MENU;
             return true;
         }
-        if (act == MotionEvent.ACTION_UP && onlineGame && chatBtn.contains(x, y)) {
+        if (act == MotionEvent.ACTION_UP && onlineGame && tap(chatBtn, x, y)) {
             askChat();
             return true;
         }
-        if (act == MotionEvent.ACTION_UP && onlineGame && oppUid != null && oppPanel.contains(x, y)) {
+        if (act == MotionEvent.ACTION_UP && onlineGame && oppUid != null && tap(oppPanel, x, y)) {
             openProfile(oppUid);
             return true;
         }

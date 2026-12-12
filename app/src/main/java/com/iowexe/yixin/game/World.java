@@ -42,6 +42,13 @@ public final class World {
     /** Balls that touched a cushion this shot, and which pocketed balls had (bank shots). */
     public final boolean[] railed = new boolean[N], banked = new boolean[N];
 
+    /** Receives collision sounds. Only the table on screen has one; copies and AI simulations stay silent. */
+    public interface Sounds {
+        int BALL = 0, CUSHION = 1, POCKET = 2;
+        void hit(int kind, double speed);
+    }
+    public Sounds sounds;
+
     public World copy() {
         World c = new World();
         System.arraycopy(x, 0, c.x, 0, N);
@@ -141,6 +148,7 @@ public final class World {
             for (int p = 0; p < POCKETS.length; p++) {
                 double dx = x[i] - POCKETS[p][0], dy = y[i] - POCKETS[p][1];
                 if (dx * dx + dy * dy < POCKET_R[p] * POCKET_R[p]) {
+                    if (sounds != null) sounds.hit(Sounds.POCKET, Math.sqrt(vx[i] * vx[i] + vy[i] * vy[i]));
                     on[i] = false;
                     vx[i] = 0;
                     vy[i] = 0;
@@ -171,6 +179,7 @@ public final class World {
                 double vrel = (vx[i] - vx[j]) * nx + (vy[i] - vy[j]) * ny;
                 if (vrel > 0) {
                     double imp = vrel * (1 + BALL_E) / 2;
+                    if (sounds != null) sounds.hit(Sounds.BALL, vrel);
                     vx[i] -= imp * nx;
                     vy[i] -= imp * ny;
                     vx[j] += imp * nx;
@@ -215,6 +224,7 @@ public final class World {
         double rightX = s > 0 ? -vy[i] / s : 0, rightY = s > 0 ? vx[i] / s : 0;
         if (vertical) {
             double vn = Math.abs(vx[i]);
+            if (sounds != null) sounds.hit(Sounds.CUSHION, vn);
             vx[i] = -vx[i] * RAIL_E;
             vy[i] *= RAIL_TANGENT;
             if (cue) {
@@ -227,6 +237,7 @@ public final class World {
             }
         } else {
             double vn = Math.abs(vy[i]);
+            if (sounds != null) sounds.hit(Sounds.CUSHION, vn);
             vy[i] = -vy[i] * RAIL_E;
             vx[i] *= RAIL_TANGENT;
             if (cue) {

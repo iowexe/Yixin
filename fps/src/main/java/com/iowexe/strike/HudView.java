@@ -552,6 +552,13 @@ public final class HudView extends View {
 
     // ------------------------------------------------------------------ touch
 
+    // A button counts only if the finger went down on it and lifted on it.
+    private float tapDownX = -1, tapDownY = -1;
+
+    private boolean tap(RectF r, float x, float y) {
+        return r.contains(x, y) && r.contains(tapDownX, tapDownY);
+    }
+
     private static boolean inCircle(float x, float y, float cx, float cy, float r) {
         float dx = x - cx, dy = y - cy;
         return dx * dx + dy * dy < r * r;
@@ -561,12 +568,13 @@ public final class HudView extends View {
     public boolean onTouchEvent(MotionEvent e) {
         int act = e.getActionMasked();
         int idx = e.getActionIndex();
+        if (act == MotionEvent.ACTION_DOWN) { tapDownX = e.getX(); tapDownY = e.getY(); }
         if (screen == MENU) {
             if (act == MotionEvent.ACTION_UP) {
                 float x = e.getX(), y = e.getY();
-                for (int i = 0; i < 2; i++) if (teamBtn[i].contains(x, y)) team = i;
-                for (int i = 0; i < 3; i++) if (diffBtn[i].contains(x, y)) difficulty = i;
-                if (startBtn.contains(x, y)) startMatch();
+                for (int i = 0; i < 2; i++) if (tap(teamBtn[i], x, y)) team = i;
+                for (int i = 0; i < 3; i++) if (tap(diffBtn[i], x, y)) difficulty = i;
+                if (tap(startBtn, x, y)) startMatch();
                 invalidate();
             }
             return true;
@@ -577,16 +585,16 @@ public final class HudView extends View {
         if (pauseOpen) {
             if (act == MotionEvent.ACTION_UP) {
                 float x = e.getX(), y = e.getY();
-                if (resumeBtn.contains(x, y)) setPause(false);
-                else if (quitBtn.contains(x, y)) quitMatch();
+                if (tap(resumeBtn, x, y)) setPause(false);
+                else if (tap(quitBtn, x, y)) quitMatch();
             }
             return true;
         }
         if (m.state == Match.OVER) {
             if (act == MotionEvent.ACTION_UP) {
                 float x = e.getX(), y = e.getY();
-                if (againBtn.contains(x, y)) startMatch();
-                else if (menuBtn.contains(x, y)) quitMatch();
+                if (tap(againBtn, x, y)) startMatch();
+                else if (tap(menuBtn, x, y)) quitMatch();
             }
             return true;
         }
@@ -595,12 +603,12 @@ public final class HudView extends View {
                 float x = e.getX(), y = e.getY();
                 Match.Buy[] items = Match.Buy.values();
                 for (int i = 0; i < items.length; i++) {
-                    if (buyRows[i].contains(x, y)) {
+                    if (tap(buyRows[i], x, y)) {
                         final Match.Buy b = items[i];
                         act(mm -> mm.buy(mm.human, b));
                     }
                 }
-                if (buyClose.contains(x, y)) buyOpen = false;
+                if (tap(buyClose, x, y)) buyOpen = false;
             }
             return true;
         }
