@@ -26,7 +26,7 @@ async function bots(){const el=document.getElementById('bots');
   let h='<h2>测试机器人 <span class="muted">（正式上架前删除）</span></h2>';
   h+='<p>状态：<b style="color:'+(d.enabled?'#6fe39b':'#e07070')+'">'+(d.enabled?'已开启':'已关闭')+'</b> · 等待 <input id="after" type="number" min="1" max="120" value="'+d.after+'" style="width:70px"> 秒没配到真人就配机器人 ';
   h+='<button onclick="botCfg('+(!d.enabled)+')">'+(d.enabled?'关闭':'开启')+'</button><button onclick="botCfg('+d.enabled+')">储存秒数</button></p>';
-  h+='<p><button onclick="botAct(\'botsCreate\',{count:10})">新增 10 个机器人</button><button class="bad" onclick="if(confirm(\'删除全部机器人帐号和它们的战绩？无法复原\'))botAct(\'botsDelete\')">删除全部机器人</button></p>';
+  h+='<p><button onclick="botAct(\\'botsCreate\\',{count:10})">新增 10 个机器人</button><button class="bad" onclick="if(confirm(\\'删除全部机器人帐号和它们的战绩？无法复原\\'))botAct(\\'botsDelete\\')">删除全部机器人</button></p>';
   if(!d.bots.length) h+='<div class="muted">目前没有机器人帐号。</div>';
   for(const b of d.bots) h+='<div class="r"><span class="tag">'+esc(b.name)+'</span>#'+esc(b.code)+' · 分数 '+b.r+' · '+b.games+' 场 '+b.wins+' 胜</div>';
   el.innerHTML=h;}catch(e){el.innerHTML='<h2>测试机器人</h2><div class="muted">错误：'+esc(e.message)+'</div>'}}

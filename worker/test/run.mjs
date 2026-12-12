@@ -1,5 +1,6 @@
 // Server logic tests against an in-memory stand-in for the Firebase REST API.
 import { handle, levelOf, tierOf, rankDelta, DB } from "../src/index.js";
+import * as adminPage from "../src/admin.js";
 
 let failures = 0;
 const check = (cond, msg) => { if (!cond) { failures++; console.log("FAIL:", msg); } else console.log("ok  ", msg); };
@@ -212,6 +213,15 @@ ad = await adminCall({ key: "adm", action: "botsDelete" });
 check(ad.deleted === 10 && !Object.keys(root.bots || {}).length && botUids.every((b) => !root.users[b] && !(root.ranks || {})[b]), "delete removes every bot");
 check(root.friends.uBBBBBBBBBBB.uCCCCCCCCCCC && !root.friends.uBBBBBBBBBBB[botUid] && !root.meta.bots.enabled, "bot friend entries gone, bots switched off");
 check(Object.values(root.codes).every((u) => !botUids.includes(u)), "bot friend codes released");
+
+// ---------------------------------------------------------------- admin page
+{
+  const html = Object.values(adminPage).find((v) => typeof v === "string");
+  const js = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  let ok = true;
+  try { new Function(js); } catch (e) { ok = false; console.log("   admin page script:", e.message); }
+  check(ok, "admin page script has no syntax errors");
+}
 
 console.log(failures ? `\n${failures} FAILED` : "\nall server tests passed");
 process.exit(failures ? 1 : 0);
